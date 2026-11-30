@@ -507,11 +507,15 @@ EOF
     fi
 
     if [[ "${SKIP_GPU_STACK}" == false ]]; then
-        info "Adding graphics-drivers PPA..."
-        sudo add-apt-repository -y ppa:graphics-drivers/ppa \
-            || error "Failed to add graphics-drivers PPA"
-        apt_get_noninteractive update -q \
-            || error "apt-get update after PPA failed"
+        if [[ "${DRIVER_VERSION}" == 620 ]]; then
+            info "Using NVIDIA's CUDA repository for driver 620; skipping graphics-drivers PPA."
+        else
+            info "Adding graphics-drivers PPA..."
+            sudo add-apt-repository -y ppa:graphics-drivers/ppa \
+                || error "Failed to add graphics-drivers PPA"
+            apt_get_noninteractive update -q \
+                || error "apt-get update after PPA failed"
+        fi
 
         # Install kernel headers explicitly — required for DKMS to build nvidia module.
         # Without this, DKMS silently fails and nvidia.ko is never built.
