@@ -1,0 +1,18 @@
+[Unit]
+Description=Record GPU dropout evidence
+After=systemd-journald.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/lib/gpu-dropout/gpu-dropout record
+StateDirectory=gpu-dropout
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

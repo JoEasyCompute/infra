@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""Record and investigate NVIDIA GPU dropouts on Linux."""
+import argparse
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from gpu_dropout_collect import bmc, journal, snapshot, utc
+
+UNIT = "gpu-dropout.service"
+STATE = Path("/var/lib/gpu-dropout")
+LOSS = re.compile(r"fallen off the bus|\bXid\b[^\n]*?\):\s*79\b", re.I)
+ADDRESS = re.compile(r"\b([0-9a-f]{4,8}):([0-9a-f]{2}:[0-9a-f]{2})(?:\.([0-7]))?\b", re.I)
+LINK = re.compile(r"DPC:.*containment|(?:AER|PCIe Bus Error).*(?:fatal|uncorrect)", re.I)
+POWER = re.compile(r"(?:power supply|\bpsu\b|power unit).*(?:fail|lost|fault)", re.I)
+
+
+def read(path, default):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return default
+    except ValueError as error:
+        print(f"gpu-dropout: ignoring unreadable {path}: {error}", file=sys.stderr)
+        return default
+
+
+def save(path, value):
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("w") as stream:
+        json.dump(value, stream, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(path)
+
+
+def loss_event(event):
+    return not event.get("unit") and LOSS.search(event["message"])
+
+
+def addresses(message):
+    return {f"{int(domain, 16):04x}:{slot.lower()}.{function or '0'}"
+            for domain, slot, function in ADDRESS.findall(message)}
+
+
+def changes(before, after):
+    if not before:
+        return {}
+    if before.get("boot") != after["boot"]:
+        return changes_across_boots(before, after)
+    known = set(before["gpus"])
+    lost = {}
+    for address in sorted(known):
+        if address in before["pci"] and address not in after["pci"]:
+            if after.get("pci_status", "ok") == "ok":
+                lost[address] = "PCI function absent"
+        elif address not in after["gpus"] and after["driver_status"] == "ok":
+            binding = after["pci"].get(address, {}).get("driver")
+            if binding != "vfio-pci":
+                lost[address] = "GPU absent from a successful NVIDIA query"
+    return lost
+
+
+def changes_across_boots(before, after):
+    """PCI addresses can move between boots, so match GPUs by UUID where possible."""
+    lost = {}
+    if after["driver_status"] == "ok":
+        present = {gpu.get("uuid") for gpu in after["gpus"].values() if gpu.get("uuid")}
+        for address, gpu in sorted(before["gpus"].items()):
+            uuid = gpu.get("uuid")
+            if (uuid in present if uuid else address in after["gpus"]):
+                continue
+            if after["pci"].get(address, {}).get("driver") == "vfio-pci":
+                continue
+            if address in after["pci"]:
+                lost[address] = "GPU absent from a successful NVIDIA query after reboot"
+            else:
+                lost[address] = "GPU not enumerated after reboot"
+    elif after.get("pci_status", "ok") == "ok":
+        functions = set(after.get("coverage", {}))
+        if len(functions) < len(before["gpus"]):
+            for address in sorted(set(before["gpus"]) - functions):
+                lost[address] = "GPU not enumerated after reboot"
+    return lost
+
+
+def coverage_lines(coverage):
+    if not isinstance(coverage, dict) or not coverage:
+        return ["  No NVIDIA GPU PCI functions observed"]
+    return [f"  {address} {entry.get('status', 'unknown')}: {entry.get('evidence', '')}"
+            for address, entry in sorted(coverage.items())]
+
+
+def events_from(data, boot):
+    return [event for event in data.get("events", []) if event.get("boot") == boot]
+
+
+def report(bundle):
+    boot = bundle["boot"]
+    events = events_from(bundle["journal"], boot)
+    samples = [sample for sample in bundle.get("samples", []) if sample["boot"] == boot]
+    before = bundle.get("baseline") or {}
+    same_boot = before.get("boot") == boot
+    affected = dict(bundle.get("lost", {}))
+    for event in events:
+        if loss_event(event):
+            for address in addresses(event["message"]) or {"unknown"}:
+                affected.setdefault(address, "NVIDIA reported loss of PCIe access")
+    print(f"Incident boot {boot} | journal {bundle['journal']['status']}")
+    if before:
+        print(f"Last known inventory {before['time']}" + ("" if same_boot else " (previous boot)"))
+    management = bundle.get("bmc", {})
+    print(f"BMC event log {management.get('status', 'unavailable')}")
+    for event in management.get("entries", []):
+        message = event if isinstance(event, str) else event.get("message", "")
+        if POWER.search(message):
+            print(f"  BMC power event, verify clock alignment and power domain: {message}")
+    kernel_cmdline = next((entry["message"].split(":", 1)[1] for entry in events
+                           if entry["message"].startswith("Kernel command line:")), "")
+    if samples:
+        latest = samples[-1]
+        print(f"Latest sample {latest['time']} | NVIDIA query {latest['driver_status']}")
+        print("Native AER coverage")
+        print("\n".join(coverage_lines(latest.get("coverage"))))
+        kernel_cmdline = latest.get("cmdline") or kernel_cmdline
+    else:
+        print("No PCIe coverage snapshot from this boot.")
+    if re.search(r"(?:^|\s)pci=(?:[^\s,]+,)*noaer(?:,|\s|$)", kernel_cmdline):
+        print("Native AER suppressed on the incident boot. Check current coverage before staging a trial.")
+    for address, reason in affected.items():
+        identity = before.get("gpus", {}).get(address, {}).get("uuid") or "UUID unknown"
+        print(f"\n{address} ({identity}) | {reason}")
+        sampled = next((sample["pci"][address] for sample in reversed(samples)
+                        if address in sample["pci"]), None)
+        known = before.get("pci", {}).get(address)
+        # Prefer the baseline only when it describes the incident boot's topology.
+        topology = ((known or sampled) if same_boot else (sampled or known)) or {}
+        path = {address, *topology.get("path", [])}
+        first_loss = next((record["time"] for record in events
+                           if loss_event(record) and address in addresses(record["message"])), None)
+        matched = [record for record in events
+                   if LINK.search(record["message"]) and addresses(record["message"]) & path
+                   and (first_loss is None or record["time"] <= first_loss)]
+        for record in matched[-5:]:
+            print(f"  PCIe path evidence {record['time']} {record['message']}")
+        preceding = [sample for sample in samples if first_loss is None or sample["time"] <= first_loss]
+        growth = counter_growth(preceding, path)
+        temperatures = [(sample["time"], sample["gpus"].get(address, {}).get("temperature"))
+                        for sample in preceding]
+        temperatures = [(stamp, value) for stamp, value in temperatures if isinstance(value, (int, float))]
+        throttled = [sample["time"] for sample in preceding
+                     if any(sample["gpus"].get(address, {}).get("throttle", {}).get(reason) == "Active"
+                            for reason in ("hw_thermal_slowdown", "sw_thermal_slowdown"))]
+        if throttled and len(temperatures) >= 2 and temperatures[-1][1] > temperatures[0][1]:
+            print(f"  Investigate cooling. Thermal slowdown at {throttled[-1]} with "
+                  f"temperature rising from {temperatures[0][1]} to {temperatures[-1][1]} °C.")
+        for device, name, delta in growth:
+            print(f"  PCIe counter {device} {name} +{delta}")
+        if matched or growth:
+            print("  Investigate the affected PCIe path. Isolate card, slot and riser in maintenance.")
+        elif "after reboot" in reason:
+            print("  GPU did not return after reboot. Check lspci enumeration, slot and riser seating "
+                  "and slot power. If the change is intended, run gpu-dropout accept-inventory.")
+        elif reason.startswith("GPU absent"):
+            print("  Check PCI driver binding, earlier driver messages and driver/kernel versions.")
+        else:
+            print("  Component cause unresolved. Check upstream PCIe and independent power evidence.")
+    if len(affected.keys() - {"unknown"}) > 1:
+        print("\nSeveral GPUs were affected. Compare their upstream PCIe and power domains.")
+    if not affected:
+        print("\nNo GPU loss established from the available evidence.")
+    print("\nTimeline")
+    for event in events[-100:]:
+        print(f"{event['time']} {event['message']}")
+
+
+def counter_growth(samples, path):
+    baseline = {}
+    growth = {}
+    for sample in samples:
+        current = {}
+        for address in path:
+            counters = dict(sample["pci"].get(address, {}).get("aer", {}))
+            counters["NVIDIA replay"] = sample["gpus"].get(address, {}).get("replay")
+            for name, count in counters.items():
+                if isinstance(count, int):
+                    key = (address, name)
+                    current[key] = count
+                    if count > baseline.get(key, count):
+                        growth[key] = growth.get(key, 0) + count - baseline[key]
+        baseline = current
+    return [(device, name, delta) for (device, name), delta in sorted(growth.items())]
+
+
+def bundle_for(boot, data, samples, baseline=None, lost=None):
+    return {"version": 1, "boot": boot, "journal": data, "samples": samples,
+            "baseline": baseline, "lost": lost or {}, "bmc": bmc()}
+
+
+def retain(state, max_bytes):
+    files = sorted(state.glob("incident-*.json"), key=lambda path: path.stat().st_mtime)
+    total = sum(path.stat().st_size for path in files)
+    for path in files:
+        if total <= max_bytes:
+            break
+        total -= path.stat().st_size
+        path.unlink()
+
+
+def record(state, interval, max_bytes):
+    with (state / "recorder.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(f"another recorder holds {state / 'recorder.lock'}; "
+                               f"check systemctl status {UNIT}") from None
+        history_file = state / "rolling.json"
+        history = read(history_file, [])
+        active = read(state / "active.json", {})
+        while True:
+            start = time.monotonic()
+            # Re-read each cycle so accept-inventory takes effect without a restart.
+            baseline = read(state / "baseline.json", None)
+            now = snapshot()
+            boot = now["boot"]
+            if history and history[-1]["boot"] != boot:
+                previous = history[-1]["boot"]
+                data = journal(previous, since=history[-1]["time"])
+                if any(loss_event(event) for event in events_from(data, previous)):
+                    incident = bundle_for(previous, data, history, baseline)
+                    save(state / f"incident-{previous}-shutdown.json", incident)
+                history = []
+            history = (history + [now])[-40:]
+            while len(history) > 1 and len(json.dumps(history)) > max_bytes // 2:
+                history.pop(0)
+            save(history_file, history)
+            since = history[max(0, len(history) - 3)]["time"]
+            if len(history) == 1:
+                since = utc(time.time() - interval)
+            data = journal(boot, since=since)
+            lost = changes(baseline, now)
+            found = [event for event in events_from(data, boot) if loss_event(event)]
+            current = active.get("boot") == boot and active.get("until", 0) > time.time()
+            unseen = found and found[-1] != active.get("last_event")
+            if not current and (unseen or (lost and lost != active.get("lost"))):
+                active = {"boot": boot, "name": f"incident-{boot}-{time.time_ns()}.json",
+                          "until": time.time() + interval * 3,
+                          "last_event": found[-1] if found else active.get("last_event"),
+                          "lost": lost}
+                incident = bundle_for(boot, journal(boot, since=min(since, history[0]["time"])),
+                                      history, baseline, lost)
+                save(state / active["name"], incident)
+                save(state / "active.json", active)
+            elif current:
+                path = state / active["name"]
+                incident = read(path, None)
+                if incident:
+                    incident["samples"] = (incident["samples"] + [now])[-45:]
+                    updated = journal(boot, since=incident["samples"][0]["time"])
+                    combined = {event.get("cursor") or (event["time"], event["message"]): event
+                                for source in (incident["journal"], updated)
+                                for event in events_from(source, boot)}
+                    updated["events"] = sorted(combined.values(), key=lambda item: item["time"])[-1000:]
+                    incident["journal"] = updated
+                    incident["lost"].update(lost)
+                    save(path, incident)
+                if (found and found[-1] != active.get("last_event")) or lost != active.get("lost"):
+                    if found:
+                        active["last_event"] = found[-1]
+                    active["lost"] = lost
+                    save(state / "active.json", active)
+            if now["driver_status"] == "ok" and now["gpus"] and not lost and not found:
+                save(state / "baseline.json", now)
+            retain(state, max_bytes // 2)
+            time.sleep(max(0, interval - (time.monotonic() - start)))
+
+
+def systemctl(*args):
+    subprocess.run(["systemctl", *args], check=True, timeout=30)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state-dir", type=Path, default=STATE)
+    commands = parser.add_subparsers(dest="command", required=True)
+    diagnose = commands.add_parser("diagnose")
+    diagnose.add_argument("--boot", default="0")
+    diagnose.add_argument("--since", default=None)
+    diagnose.add_argument("--until", default=None)
+    diagnose.add_argument("--output", type=Path)
+    recorder = commands.add_parser("record")
+    recorder.add_argument("--interval", type=int, default=30)
+    recorder.add_argument("--max-mib", type=int, default=64)
+    recorder.add_argument("--aer-next-boot", action="store_true")
+    commands.add_parser("status")
+    commands.add_parser("accept-inventory",
+                        help="accept the current GPU set as known, e.g. after an intended removal")
+    commands.add_parser("cancel-aer-trial")
+    commands.add_parser("report").add_argument("bundle", type=Path)
+    args = parser.parse_args()
+    state = args.state_dir
+    os.umask(0o077)
+    if args.command == "report":
+        incident = read(args.bundle, None)
+        if not isinstance(incident, dict) or incident.get("version") != 1:
+            raise ValueError("Expected a version 1 incident bundle")
+        report(incident)
+    elif args.command == "diagnose":
+        now = snapshot()
+        data = journal(args.boot, args.since or "-2h", args.until)
+        boot = data.get("boot") or (now["boot"] if args.boot in ("0", now["boot"]) else args.boot)
+        history = read(state / "rolling.json", [])
+        if boot == "-1" and history and history[-1]["boot"] != now["boot"]:
+            boot = history[-1]["boot"]
+        history = [sample for sample in history if sample["boot"] == boot]
+        archived = []
+        if re.fullmatch(r"[a-f0-9]{32}", boot):
+            archived = [read(path, {}) for path in sorted(state.glob(f"incident-{boot}-*.json"))]
+        samples_by_time = {sample["time"]: sample for incident in archived
+                           for sample in incident.get("samples", []) if sample["boot"] == boot}
+        samples_by_time.update({sample["time"]: sample for sample in history})
+        history = [samples_by_time[stamp] for stamp in sorted(samples_by_time)]
+        baseline = read(state / "baseline.json", None)
+        if boot == now["boot"]:
+            history.append(now)
+        incident = bundle_for(boot, data, history, baseline,
+                              changes(baseline, now) if boot == now["boot"] else None)
+        if not args.since and not args.until and archived:
+            merged = {event.get("cursor") or (event["time"], event["message"]): event
+                      for source in [*archived, incident] for event in events_from(source["journal"], boot)}
+            incident["journal"]["events"] = sorted(merged.values(), key=lambda event: event["time"])
+            if boot != now["boot"]:
+                incident["baseline"] = archived[-1].get("baseline")
+                incident["bmc"] = archived[-1].get("bmc", {})
+        if args.output:
+            with args.output.open("x") as stream:
+                json.dump(incident, stream, indent=2)
+        report(incident)
+    elif args.command == "record":
+        if args.interval < 5 or args.max_mib < 4:
+            parser.error("record requires at least a 5-second interval and 4 MiB budget")
+        if args.aer_next_boot:
+            from gpu_dropout_grub import arm
+            if os.geteuid() != 0 or state != STATE:
+                parser.error("the one-shot trial requires root and the installed recorder")
+            state.mkdir(mode=0o700, parents=True, exist_ok=True)
+            systemctl("enable", "--now", UNIT)
+            systemctl("is-active", "--quiet", UNIT)
+            print("Recorder enabled and running.", flush=True)
+            print(arm(state))
+        else:
+            state.mkdir(mode=0o700, parents=True, exist_ok=True)
+            record(state, args.interval, args.max_mib * 1024 * 1024)
+    elif args.command == "status":
+        from gpu_dropout_grub import status
+        subprocess.run(["systemctl", "is-active", UNIT], timeout=10, check=False)
+        print(status(state))
+        now = snapshot()
+        print(f"Current boot {now['boot']}")
+        print("Native AER coverage")
+        print("\n".join(coverage_lines(now.get("coverage"))))
+    elif args.command == "accept-inventory":
+        now = snapshot()
+        if now["driver_status"] != "ok" or not now["gpus"]:
+            raise RuntimeError(f"accept-inventory needs a successful NVIDIA query "
+                               f"(status {now['driver_status']})")
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        save(state / "baseline.json", now)
+        print(f"Accepted {len(now['gpus'])} GPUs as the known inventory.")
+    else:
+        from gpu_dropout_grub import cancel
+        print(cancel(state))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        print(f"gpu-dropout: {error}", file=sys.stderr)
+        sys.exit(1)
