@@ -18,6 +18,8 @@ LOSS = re.compile(r"fallen off the bus|\bXid\b[^\n]*?\):\s*79\b", re.I)
 ADDRESS = re.compile(r"\b([0-9a-f]{4,8}):([0-9a-f]{2}:[0-9a-f]{2})(?:\.([0-7]))?\b", re.I)
 LINK = re.compile(r"DPC:.*containment|(?:AER|PCIe Bus Error).*(?:fatal|uncorrect)", re.I)
 POWER = re.compile(r"(?:power supply|\bpsu\b|power unit).*(?:fail|lost|fault)", re.I)
+HARDWARE = re.compile(r"\{(\d+)\}\[Hardware Error\]:\s*(.*)")
+CPER_DEVICE = re.compile(r"^device_id: ([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])$", re.I)
 
 
 def read(path, default):
@@ -89,6 +91,42 @@ def changes_across_boots(before, after):
     return lost
 
 
+def hardware_errors(events):
+    """Group firmware-first (GHES/CPER) records, one kernel line per journal entry.
+
+    Each record's lines share a {sequence} prefix. The PCI address comes from the
+    "device_id: SSSS:BB:DD.F" line, not the "vendor_id: ..., device_id: 0x..." line.
+    """
+    records = {}
+    for event in events:
+        match = HARDWARE.search(event["message"])
+        if not match:
+            continue
+        sequence, text = match.group(1), match.group(2).strip()
+        record = records.setdefault(sequence, {"time": event["time"], "severity": "unknown",
+                                               "sections": [], "devices": []})
+        if text.startswith("event severity:"):
+            record["severity"] = text.split(":", 1)[1].strip()
+        elif text.startswith("section_type:"):
+            record["sections"].append(text.split(":", 1)[1].strip())
+        else:
+            device = CPER_DEVICE.match(text)
+            if device and device.group(1).lower() not in record["devices"]:
+                record["devices"].append(device.group(1).lower())
+    return sorted(records.values(), key=lambda record: record["time"])
+
+
+def osc_line(osc):
+    if not osc:
+        return "PCIe control (_OSC) unknown"
+    text = f"PCIe control (_OSC): Linux owns {', '.join(osc['granted']) or 'nothing'}"
+    if osc["refused"]:
+        text += f" | firmware kept {', '.join(osc['refused'])}"
+    if osc["notes"]:
+        text += f" | {'; '.join(osc['notes'])}"
+    return text
+
+
 def coverage_lines(coverage):
     if not isinstance(coverage, dict) or not coverage:
         return ["  No NVIDIA GPU PCI functions observed"]
@@ -120,6 +158,9 @@ def report(bundle):
         message = event if isinstance(event, str) else event.get("message", "")
         if POWER.search(message):
             print(f"  BMC power event, verify clock alignment and power domain: {message}")
+    hardware = hardware_errors(events)
+    pcie_records = [record for record in hardware if "PCIe error" in record["sections"]]
+    print(f"Firmware [Hardware Error] records {len(hardware)} | PCIe {len(pcie_records)}")
     kernel_cmdline = next((entry["message"].split(":", 1)[1] for entry in events
                            if entry["message"].startswith("Kernel command line:")), "")
     if samples:
@@ -150,6 +191,14 @@ def report(bundle):
                    and (first_loss is None or record["time"] <= first_loss)]
         for record in matched[-5:]:
             print(f"  PCIe path evidence {record['time']} {record['message']}")
+        firmware = [record for record in pcie_records if set(record["devices"]) & path
+                    and (first_loss is None or record["time"] <= first_loss)]
+        for record in firmware[-5:]:
+            print(f"  Firmware PCIe error {record['time']} {record['severity']} on "
+                  f"{', '.join(record['devices'])}")
+        if len(firmware) > 5:
+            print(f"  {len(firmware)} firmware PCIe error records on this path; the kernel prints "
+                  "at most two every five seconds")
         preceding = [sample for sample in samples if first_loss is None or sample["time"] <= first_loss]
         growth = counter_growth(preceding, path)
         temperatures = [(sample["time"], sample["gpus"].get(address, {}).get("temperature"))
@@ -163,7 +212,7 @@ def report(bundle):
                   f"temperature rising from {temperatures[0][1]} to {temperatures[-1][1]} °C.")
         for device, name, delta in growth:
             print(f"  PCIe counter {device} {name} +{delta}")
-        if matched or growth:
+        if matched or growth or firmware:
             print("  Investigate the affected PCIe path. Isolate card, slot and riser in maintenance.")
         elif "after reboot" in reason:
             print("  GPU did not return after reboot. Check lspci enumeration, slot and riser seating "
@@ -364,6 +413,7 @@ def main():
         print(status(state))
         now = snapshot()
         print(f"Current boot {now['boot']}")
+        print(osc_line(now.get("osc")))
         print("Native AER coverage")
         print("\n".join(coverage_lines(now.get("coverage"))))
     elif args.command == "accept-inventory":

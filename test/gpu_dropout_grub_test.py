@@ -111,6 +111,7 @@ class TrialEntryTest(unittest.TestCase):
             with patch.object(grub, "GRUB", path), patch.object(grub, "run", command), \
                     patch.object(grub, "pending", lambda: env.copy()), patch.object(Path, "read_text", read):
                 self.assertIn("staged", grub.arm(path))
+                self.assertEqual((path / "custom.cfg").stat().st_mode & 0o777, 0o644)
                 self.assertIn("already pending", grub.arm(path))
                 self.assertIn("pending", grub.status(path))
                 self.assertIn("removed", grub.cancel(path))

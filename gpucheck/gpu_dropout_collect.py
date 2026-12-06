@@ -27,6 +27,12 @@ EVENT = re.compile(
     r"API mismatch|nvidia.*(?:failed|error)|amdgpu.*(?:failed|error)|"
     r"^Kernel command line:", re.I
 )
+OSC = re.compile(
+    r"_OSC: (OS now controls|OS assumes control of|platform does not support|"
+    r"not requesting control; platform does not support|not requesting OS control; OS requires|"
+    r"platform retains control of PCIe features)\s*[\[(]([^\])]*)"
+)
+_OSC_CACHE = {}
 
 
 def utc(timestamp=None):
@@ -176,12 +182,69 @@ def aer_blockers(cmdline):
     return sorted(set(blockers))
 
 
+def osc_summary(text):
+    """Summarize PCIe feature control negotiated through _OSC across root complexes."""
+    granted, refused, notes = set(), set(), set()
+    for line in text.splitlines():
+        if "not requesting _OSC control" in line:
+            notes.add("PCIe port services disabled")
+        match = OSC.search(line)
+        if not match:
+            continue
+        kind, items = match.groups()
+        names = set(items.split())
+        if kind in ("OS now controls", "OS assumes control of"):
+            granted |= names
+        elif kind.endswith("platform does not support"):
+            refused |= names
+        elif kind.startswith("not requesting OS control"):
+            notes.add("Linux did not request control")
+        else:
+            notes.add("firmware retained control")
+    if not (granted or refused or notes):
+        return None
+    # Only report a refusal that no root complex granted.
+    return {"granted": sorted(granted), "refused": sorted(refused - granted), "notes": sorted(notes)}
+
+
+def osc_state(boot):
+    """Read this boot's _OSC lines once; they are logged in the first seconds of boot."""
+    if boot in _OSC_CACHE:
+        return _OSC_CACHE[boot]
+    stat = read(Path("/proc/stat")) or ""
+    started = next((int(line.split()[1]) for line in stat.splitlines() if line.startswith("btime ")), None)
+    if started is None:
+        return None
+    status, output = probe(["journalctl", "-k", "-b", "0", "--no-pager", "-o", "cat",
+                            "--until", journal_time(utc(started + 300), round_up=True)], timeout=12)
+    if status not in ("ok", "truncated"):
+        return None
+    _OSC_CACHE[boot] = osc_summary(output)
+    return _OSC_CACHE[boot]
+
+
+def unbound_reason(osc):
+    """Explain a GPU path with no Linux AER service, using the _OSC outcome when known."""
+    if osc and "AER" in osc["refused"]:
+        return "firmware", ("Firmware refused AER control (_OSC: platform does not support AER); "
+                            "PCIe errors reach Linux only as firmware [Hardware Error] records")
+    if osc and "firmware retained control" in osc["notes"]:
+        return "firmware", "Firmware retained PCIe control (_OSC failed)"
+    if osc and "AER" in osc["granted"]:
+        return "unknown", "Linux owns AER per _OSC but no AER service is bound on this GPU path"
+    if osc and "Linux did not request control" in osc["notes"]:
+        return "unknown", "Linux did not request PCIe control through _OSC"
+    return "unknown", ("No Linux AER service on this GPU path; firmware may have kept PCIe "
+                       "error control (check _OSC in the kernel log)")
+
+
 def snapshot():
     boot = read(Path("/proc/sys/kernel/random/boot_id"))
     if boot:
         boot = boot.replace("-", "")
     cmdline = read(Path("/proc/cmdline"))
     blockers = aer_blockers(cmdline)
+    osc = osc_state(boot) if boot else None
     pci = {}
     coverage = {}
     gpu_devices = []
@@ -197,9 +260,7 @@ def snapshot():
                 if port not in pci:
                     pci[port] = device_info(PCI / port)
             active = [port for port in info["path"] if pci[port]["aer_service"]]
-            reason = ("No Linux AER service on this GPU path; firmware may have kept PCIe "
-                      "error control (check _OSC in the kernel log)")
-            status = "unknown"
+            status, reason = unbound_reason(osc)
             if active:
                 status, reason = "active", "Linux AER service bound on " + ", ".join(active)
             elif blockers:
@@ -208,7 +269,7 @@ def snapshot():
     driver_status, gpus = driver_inventory()
     return {
         "boot": boot, "time": utc(), "cmdline": cmdline, "pci": pci, "gpus": gpus,
-        "driver_status": driver_status, "coverage": coverage,
+        "driver_status": driver_status, "coverage": coverage, "osc": osc,
         "pci_status": "ok" if PCI.is_dir() else "unavailable",
     }
 

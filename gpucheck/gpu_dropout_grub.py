@@ -115,6 +115,8 @@ def _arm():
     with tempfile.NamedTemporaryFile(mode="w", dir=GRUB, prefix=".gpu-dropout-", delete=False) as stream:
         staged = Path(stream.name)
         stream.write(entry)
+    # Match the rest of /boot/grub so operators can inspect the entry without root.
+    os.chmod(staged, 0o644)
     try:
         run("grub-script-check", str(staged))
         if pending().get("next_entry"):

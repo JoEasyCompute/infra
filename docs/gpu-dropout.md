@@ -36,7 +36,15 @@ Coverage in `gpu-dropout status` reads `disabled` when the boot line blocks nati
 - `pci=noaer` disables AER directly.
 - `pcie_aspm=off` removes ASPM from the PCIe features Linux reports to firmware (`_OSC`). The kernel then never requests PCIe error control, so the AER and DPC services do not attach. The kernel log shows `_OSC: not requesting OS control; OS requires [ExtendedConfig ASPM ClockPM MSI]`.
 
-`unknown` means no blocking option is set but Linux still did not get control, usually because firmware refused it. Check the `_OSC` lines in `journalctl -k -b`.
+`firmware` means Linux asked but firmware refused AER control (`_OSC: platform does not support [AER ...]`). Status prints the negotiated `_OSC` result on its own line. Native AER then needs a BIOS change, usually an AMD CBS/NBIO option that switches PCIe error reporting from Firmware First to OS First. `unknown` means the tool could not explain the missing AER service.
+
+### Firmware-first evidence
+
+When firmware owns PCIe errors, it reports them to Linux as multi-line `[Hardware Error]` records. The report counts them and lists PCIe records whose `device_id` sits on an affected GPU's path before the first loss. The kernel prints at most two records every five seconds, and firmware may filter correctable errors, so a quiet log does not prove a clean link. Check the BMC event log as well. To see whether firmware forwards anything at all:
+
+```sh
+sudo journalctl -k --since -30d --no-pager | grep -c 'Hardware Error'
+```
 
 ### One-boot trial
 

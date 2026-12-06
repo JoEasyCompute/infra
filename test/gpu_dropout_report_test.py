@@ -105,6 +105,58 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(collect.aer_blockers("ro pcie_aspm.policy=performance"), [])
         self.assertEqual(collect.aer_blockers(None), [])
 
+    def test_osc_summary_from_provisioned_hosts(self):
+        # Trial boot on a 7V13 host: Linux asked, firmware refused AER/DPC.
+        trial = "\n".join([
+            "acpi PNP0A08:00: _OSC: OS supports [ExtendedConfig ASPM ClockPM Segments MSI EDR HPX-Type3]",
+            "acpi PNP0A08:00: _OSC: platform does not support [AER LTR DPC]",
+            "acpi PNP0A08:00: _OSC: OS now controls [PCIeHotplug SHPCHotplug PME PCIeCapability]",
+            "acpi PNP0A08:01: _OSC: platform does not support [AER LTR DPC]",
+        ])
+        osc = collect.osc_summary(trial)
+        self.assertEqual(osc["refused"], ["AER", "DPC", "LTR"])
+        self.assertIn("PME", osc["granted"])
+        self.assertEqual(collect.unbound_reason(osc)[0], "firmware")
+        # Normal boot with pcie_aspm=off: Linux never asked.
+        blocked = collect.osc_summary(
+            "acpi PNP0A08:00: _OSC: not requesting OS control; OS requires [ExtendedConfig ASPM ClockPM MSI]")
+        self.assertEqual(blocked["notes"], ["Linux did not request control"])
+        self.assertIn("did not request", collect.unbound_reason(blocked)[1])
+        self.assertIsNone(collect.osc_summary("unrelated kernel line"))
+        self.assertEqual(collect.unbound_reason(None)[0], "unknown")
+
+    def test_firmware_pcie_record_on_gpu_path(self):
+        def record(sequence, device, severity, second):
+            lines = [
+                "Hardware error from APEI Generic Hardware Error Source: 1",
+                f"event severity: {severity}",
+                f" Error 0, type: {severity}",
+                "  section_type: PCIe error",
+                "  port_type: 4, root port",
+                f"  device_id: {device}",
+                "  vendor_id: 0x1022, device_id: 0x1483",
+            ]
+            return [{"boot": "one", "time": f"2026-12-05T06:00:0{second}+00:00",
+                     "message": f"{{{sequence}}}[Hardware Error]: {line}"} for line in lines]
+
+        events = record(1, PORT, "recoverable", 1) + record(2, OTHER, "fatal", 1)
+        grouped = CLI["hardware_errors"](events)
+        self.assertEqual([item["devices"] for item in grouped], [[PORT], [OTHER]])
+        self.assertEqual(grouped[0]["severity"], "recoverable")
+        events.append({"boot": "one", "time": "2026-12-05T06:00:02+00:00",
+                       "message": "NVRM: Xid (PCI:0000:01:00): 79, pid=1, GPU has fallen off the bus."})
+        events += record(3, PORT, "fatal", 3)  # After the loss: not evidence.
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            CLI["report"]({"boot": "one", "samples": [sample()], "baseline": sample(),
+                           "journal": {"status": "ok", "events": events}})
+        findings = output.getvalue().split("Timeline")[0]
+        self.assertIn("Firmware [Hardware Error] records 3 | PCIe 3", findings)
+        self.assertIn(f"Firmware PCIe error 2026-12-05T06:00:01+00:00 recoverable on {PORT}", findings)
+        self.assertNotIn(f"on {OTHER}", findings)
+        self.assertNotIn("06:00:03", findings)
+        self.assertIn("Investigate the affected PCIe path", findings)
+
     def test_coverage_lines(self):
         lines = CLI["coverage_lines"]({GPU: {"status": "active", "evidence": "bound"}})
         self.assertEqual(lines, [f"  {GPU} active: bound"])
