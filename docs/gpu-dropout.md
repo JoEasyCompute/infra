@@ -4,16 +4,16 @@ Use this tool on a systemd Linux host with NVIDIA GPUs. Python 3, systemd's jour
 
 ## Install
 
-From the checkout, run the following on the target host.
+New hosts get the tool from `install/base-install.sh`, which installs it and starts the recorder. On a host provisioned earlier, update the checkout and run the installer:
 
 ```sh
-sudo install -d /usr/local/lib/gpu-dropout
-sudo install -m 0755 gpucheck/gpu-dropout /usr/local/lib/gpu-dropout/
-sudo install -m 0644 gpucheck/gpu_dropout_{collect,grub}.py /usr/local/lib/gpu-dropout/
-sudo ln -s /usr/local/lib/gpu-dropout/gpu-dropout /usr/local/bin/gpu-dropout
-sudo install -m 0644 gpucheck/gpu-dropout.service /etc/systemd/system/
-sudo systemctl daemon-reload
+cd ~/infra && git pull
+sudo bash install/gpu-dropout-install.sh            # install or update, then start the recorder
+sudo bash install/gpu-dropout-install.sh --status   # installed vs checkout, recorder state, AER coverage
+sudo bash install/gpu-dropout-install.sh --uninstall   # add --purge to also delete /var/lib/gpu-dropout
 ```
+
+Re-run the installer after each `git pull` to update; it replaces the program files and restarts the recorder. It also works from a flat copy such as `/opt/provision` when the `gpucheck/gpu-dropout*` files sit next to it, or with `--source DIR`. It warns when `nvidia-smi` or `ipmitool` is missing or the journal is not persistent.
 
 ## Investigate and record
 
@@ -29,7 +29,16 @@ The default journal window is two hours. Use `--since` and `--until` to target a
 
 Compare the first Xid with the PCI address, upstream bridge, driver visibility and pre-event counters. For a suspected shared power event, compare the local BMC clock with the host clock and verify the timing and affected power domain. A fatal error on a shared bridge identifies a branch for investigation. Isolate individual cards, slots and risers during maintenance. Journal retention and the sampling interval limit visibility after sudden power loss. Keep bundles private and redact identifiers before sharing.
 
-## AER for the next boot
+## Native AER
+
+Coverage in `gpu-dropout status` reads `disabled` when the boot line blocks native AER. Two provisioning options do that:
+
+- `pci=noaer` disables AER directly.
+- `pcie_aspm=off` removes ASPM from the PCIe features Linux reports to firmware (`_OSC`). The kernel then never requests PCIe error control, so the AER and DPC services do not attach. The kernel log shows `_OSC: not requesting OS control; OS requires [ExtendedConfig ASPM ClockPM MSI]`.
+
+`unknown` means no blocking option is set but Linux still did not get control, usually because firmware refused it. Check the `_OSC` lines in `journalctl -k -b`.
+
+### One-boot trial
 
 ```sh
 sudo gpu-dropout record --aer-next-boot
@@ -37,6 +46,19 @@ sudo gpu-dropout status
 sudo gpu-dropout cancel-aer-trial
 ```
 
-The setup command starts the recorder and stages a one-shot entry on supported GRUB hosts with a verified default and writable environment. Reboot at the scheduled maintenance time. Run status again after reboot to check effective native AER coverage. Normally GRUB consumes the selection during the trial boot and the original default applies on the following boot. The cancellation command clears this tool's selection and removes its trial entry.
+The setup command starts the recorder and stages a one-shot GRUB entry on supported hosts with a verified default and a writable environment. The trial entry is the normal entry without `pci=noaer` and `pcie_aspm=off`. It keeps every other option and adds `pcie_aspm.policy=performance` when absent, so ASPM stays off. Reboot at the scheduled maintenance time. GRUB consumes the selection during the trial boot, and the original default applies on the following boot. The cancellation command clears this tool's selection and removes its trial entry before the reboot.
 
-If staging is unavailable, the recorder can still run. For a manual trial, edit the normal GRUB entry at the boot menu and remove only the `noaer` option from `pci=`. Keep all other options and boot the edited entry. Native AER availability depends on kernel support and firmware ownership. Verify coverage with status after boot.
+After the trial boot, run status again. `active` on every GPU means Linux owns AER on those paths. Native AER changes error handling: a fatal error can trigger a kernel link reset or DPC containment, and a noisy link can flood the kernel log with correctable errors. Watch the log during the trial.
+
+If staging is unavailable, the recorder can still run. For a manual trial, edit the normal GRUB entry at the boot menu, remove `pcie_aspm=off` and the `noaer` option from `pci=`, and boot the edited entry.
+
+### Keep native AER on a host
+
+When the trial looks clean, switch the host to native AER permanently and reboot:
+
+```sh
+sudo bash install/pcie-aspm.sh --enable --native-aer
+sudo bash install/pcie-aspm.sh --status
+```
+
+Re-running `base-install.sh` keeps this mode. Revert with `sudo bash install/pcie-aspm.sh --enable`. The provisioning default still blocks native AER until it has been validated on more hosts.

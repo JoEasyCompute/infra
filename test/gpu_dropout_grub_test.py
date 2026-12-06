@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gpucheck"))
 import gpu_dropout_grub as grub
-from gpu_dropout_grub import trial_entry
+from gpu_dropout_grub import native_aer_args, trial_entry
 
 
 # Header, entry and 41_custom text as generated on Ubuntu 22.04 and 24.04.
@@ -43,6 +43,25 @@ class TrialEntryTest(unittest.TestCase):
         self.assertIn("pci=realloc=on ro $vt_handoff", entry)
         self.assertIn("initrd /initrd.img", entry)
         self.assertNotIn("noaer", entry)
+
+    def test_drops_pcie_aspm_off_and_keeps_policy(self):
+        # Boot line from a provisioned host with no pci=noaer.
+        args = ("root=/dev/mapper/ubuntu--vg-ubuntu--lv ro pcie_aspm=off pci=realloc=on "
+                "pcie_aspm.policy=performance nvme_core.default_ps_max_latency_us=0")
+        self.assertEqual(native_aer_args(args),
+                         "root=/dev/mapper/ubuntu--vg-ubuntu--lv ro pci=realloc=on "
+                         "pcie_aspm.policy=performance nvme_core.default_ps_max_latency_us=0")
+        entry = trial_entry(CONFIG.replace("pci=noaer pci=noaer,realloc=on",
+                                           "pcie_aspm=off pci=realloc=on"), {})
+        self.assertNotIn("pcie_aspm=off", entry)
+        self.assertEqual(entry.count("pcie_aspm.policy=performance"), 1)
+
+    def test_adds_performance_policy_when_absent(self):
+        self.assertEqual(native_aer_args("ro pcie_aspm=off pci=noaer quiet"),
+                         "ro quiet pcie_aspm.policy=performance")
+        self.assertEqual(native_aer_args("ro pcie_aspm.policy=powersave pcie_aspm=off"),
+                         "ro pcie_aspm.policy=powersave")
+        self.assertIsNone(native_aer_args("ro pci=realloc=on pcie_aspm.policy=performance"))
 
     def test_accepts_quoted_custom_source(self):
         quoted = CONFIG.replace("source ${config_directory}/custom.cfg",

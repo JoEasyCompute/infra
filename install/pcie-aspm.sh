@@ -13,7 +13,9 @@ error()   { echo -e "${RED}[ERROR]${NC}   $*"; exit 1; }
 section() { echo -e "\n${BOLD}${CYAN}-- $* --${NC}"; }
 
 ACTION=""
+NATIVE_AER=false
 GRUB_DROPIN="/etc/default/grub.d/99-infra-pcie-aspm.cfg"
+NATIVE_AER_MARKER="# Mode: native-aer"
 MANAGED_BOOT_ARGS=(
     "pcie_aspm=off"
     "pci=noaer"
@@ -21,6 +23,9 @@ MANAGED_BOOT_ARGS=(
     "pcie_aspm.policy=performance"
     "nvme_core.default_ps_max_latency_us=0"
 )
+# pci=noaer disables AER; pcie_aspm=off stops the kernel requesting PCIe error
+# control through _OSC. Native AER mode omits both and keeps ASPM off by policy.
+AER_BLOCKING_ARGS=("pcie_aspm=off" "pci=noaer")
 
 usage() {
     cat <<EOF
@@ -28,6 +33,8 @@ Usage: $(basename "$0") [OPTIONS]
 
 Options:
   --enable               Write the managed GRUB drop-in that appends the boot policy args
+  --native-aer           With --enable, omit pcie_aspm=off and pci=noaer so Linux owns
+                         PCIe error reporting (AER/DPC); ASPM stays off by policy
   --disable              Remove the managed GRUB drop-in
   --status               Show the managed drop-in and current boot policy state
   -h, --help             Show this help
@@ -39,6 +46,7 @@ Notes:
 Examples:
   sudo $(basename "$0") --status
   sudo $(basename "$0") --enable
+  sudo $(basename "$0") --enable --native-aer
   sudo $(basename "$0") --disable
 EOF
     exit 0
@@ -47,6 +55,7 @@ EOF
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --enable) ACTION="enable"; shift ;;
+        --native-aer) NATIVE_AER=true; shift ;;
         --disable) ACTION="disable"; shift ;;
         --status) ACTION="status"; shift ;;
         -h|--help) usage ;;
@@ -55,6 +64,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "${ACTION}" ]] || error "Specify --enable, --disable, or --status"
+if [[ "${NATIVE_AER}" == true && "${ACTION}" != "enable" ]]; then
+    error "--native-aer only applies with --enable"
+fi
 
 if [[ "${ACTION}" != "status" ]] && [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
     exec sudo -E "$0" "${ORIGINAL_ARGS[@]}"
@@ -80,6 +92,29 @@ boot_cmdline_has_arg() {
     grep -Fqw -- "${arg}" /proc/cmdline 2>/dev/null
 }
 
+is_aer_blocking_arg() {
+    local arg="$1" blocking
+    for blocking in "${AER_BLOCKING_ARGS[@]}"; do
+        [[ "${arg}" == "${blocking}" ]] && return 0
+    done
+    return 1
+}
+
+dropin_is_native_aer() {
+    [[ -f "${GRUB_DROPIN}" ]] && grep -Fqx "${NATIVE_AER_MARKER}" "${GRUB_DROPIN}"
+}
+
+# Prints the args the drop-in applies in the given mode, one per line.
+policy_args() {
+    local native="$1" arg
+    for arg in "${MANAGED_BOOT_ARGS[@]}"; do
+        if [[ "${native}" == true ]] && is_aer_blocking_arg "${arg}"; then
+            continue
+        fi
+        printf '%s\n' "${arg}"
+    done
+}
+
 boot_cmdline_policy_summary() {
     local present=()
     local arg
@@ -98,12 +133,19 @@ boot_cmdline_policy_summary() {
 }
 
 boot_policy_is_complete() {
-    local arg
-    for arg in "${MANAGED_BOOT_ARGS[@]}"; do
+    local native="$1" arg
+    while IFS= read -r arg; do
         if ! boot_cmdline_has_arg "${arg}"; then
             return 1
         fi
-    done
+    done < <(policy_args "${native}")
+    if [[ "${native}" == true ]]; then
+        for arg in "${AER_BLOCKING_ARGS[@]}"; do
+            if boot_cmdline_has_arg "${arg}"; then
+                return 1
+            fi
+        done
+    fi
     return 0
 }
 
@@ -129,13 +171,16 @@ write_dropin() {
         cat <<EOF
 # Managed by install/pcie-aspm.sh
 EOF
+        if [[ "${NATIVE_AER}" == true ]]; then
+            printf '%s\n' "${NATIVE_AER_MARKER}"
+        fi
         local arg
-        for arg in "${MANAGED_BOOT_ARGS[@]}"; do
+        while IFS= read -r arg; do
             printf 'case " ${GRUB_CMDLINE_LINUX_DEFAULT:-} " in\n'
             printf '    *" %s "*) ;;\n' "${arg}"
             printf '    *) GRUB_CMDLINE_LINUX_DEFAULT="${GRUB_CMDLINE_LINUX_DEFAULT:+${GRUB_CMDLINE_LINUX_DEFAULT} }%s" ;;\n' "${arg}"
             printf 'esac\n'
-        done
+        done < <(policy_args "${NATIVE_AER}")
     } > "${GRUB_DROPIN}"
     chmod 0644 "${GRUB_DROPIN}"
 }
@@ -144,14 +189,26 @@ show_status() {
     section "PCIe / NVMe Boot Policy"
     info "Managed GRUB drop-in : ${GRUB_DROPIN}"
     info "Drop-in state         : $(managed_dropin_status)"
+    local native=false
+    if dropin_is_native_aer; then
+        native=true
+    fi
     if [[ -f "${GRUB_DROPIN}" ]]; then
-        info "Configured for next boot: $(printf '%s' "${MANAGED_BOOT_ARGS[*]}")"
+        if [[ "${native}" == true ]]; then
+            info "Mode                  : native AER"
+        else
+            info "Mode                  : AER blocked (default)"
+        fi
+        info "Configured for next boot: $(policy_args "${native}" | paste -sd' ' -)"
     else
         info "Configured for next boot: not forcing managed boot args"
     fi
     info "Current boot cmdline  : $(boot_cmdline_policy_summary)"
     info "Active module policy  : $(current_policy)"
-    if boot_policy_is_complete; then
+    if [[ "${native}" == true ]] && grep -Eqs '^[[:space:]]*GRUB_CMDLINE_LINUX(_DEFAULT)?=.*(pcie_aspm=off|noaer)' /etc/default/grub; then
+        warn "/etc/default/grub itself sets pcie_aspm=off or pci=noaer; remove it there for native AER"
+    fi
+    if boot_policy_is_complete "${native}"; then
         success "Managed PCIe / NVMe boot policy is present in the current boot"
     else
         warn "Managed PCIe / NVMe boot policy is incomplete or absent in the current boot"
@@ -162,7 +219,12 @@ enable_policy() {
     section "PCIe / NVMe Boot Policy"
     write_dropin
     ensure_grub_update
-    success "Enabled managed PCIe / NVMe boot policy"
+    if [[ "${NATIVE_AER}" == true ]]; then
+        success "Enabled managed PCIe / NVMe boot policy with native AER"
+        info "After reboot, confirm coverage with: sudo gpu-dropout status"
+    else
+        success "Enabled managed PCIe / NVMe boot policy"
+    fi
     warn "Reboot required for the change to take effect"
 }
 

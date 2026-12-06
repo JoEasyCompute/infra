@@ -178,7 +178,11 @@ During install, `base-install.sh` also writes a managed GRUB drop-in:
 
 The drop-in is a separate managed file so reruns are idempotent and uninstall can remove only the installer-managed policy. After writing the file, the installer runs `update-grub` so the next boot picks up the change.
 
-To inspect, enable, or disable the same policy after provisioning, use `install/pcie-aspm.sh`. The operator reference lives in [docs/pcie-aspm.md](pcie-aspm.md).
+To inspect, enable, or disable the same policy after provisioning, use `install/pcie-aspm.sh`. The operator reference lives in [docs/pcie-aspm.md](pcie-aspm.md). If a host was switched to native AER with `pcie-aspm.sh --enable --native-aer`, re-running the installer keeps that mode.
+
+### GPU dropout recorder
+
+After the repos step, the installer runs `install/gpu-dropout-install.sh` to install `gpu-dropout` and start `gpu-dropout.service`. A failure there only warns. For hosts provisioned before this step, run `sudo bash install/gpu-dropout-install.sh` from an updated checkout. `--uninstall` removes the recorder and keeps `/var/lib/gpu-dropout`. See [docs/gpu-dropout.md](gpu-dropout.md).
 
 For a last-resort in-band emergency reboot from the host console, use `install/force-reboot.sh --yes` as root. It syncs filesystems, remounts them read-only, then triggers a SysRq reboot. It defaults to dry-run unless `--yes` is supplied.
 

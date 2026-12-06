@@ -734,33 +734,41 @@ configure_pcie_aspm() {
     section "PCIe / NVMe Boot Policy"
 
     local grub_d="/etc/default/grub.d/99-infra-pcie-aspm.cfg"
+    local native_marker="# Mode: native-aer"
+    local native_aer=false
+    local tmp_file arg
+    local boot_args=(
+        "pcie_aspm=off"
+        "pci=noaer"
+        "pci=realloc=on"
+        "pcie_aspm.policy=performance"
+        "nvme_core.default_ps_max_latency_us=0"
+    )
 
+    # Keep a host switched to native AER by pcie-aspm.sh --enable --native-aer.
+    if [[ -f "${grub_d}" ]] && grep -Fqx "${native_marker}" "${grub_d}"; then
+        native_aer=true
+        info "Native AER mode set on this host — keeping pcie_aspm=off and pci=noaer off the boot line"
+    fi
+
+    tmp_file="$(mktemp)"
+    {
+        printf '# PCIe / storage boot policy — added by base-install.sh\n'
+        [[ "${native_aer}" == true ]] && printf '%s\n' "${native_marker}"
+        for arg in "${boot_args[@]}"; do
+            if [[ "${native_aer}" == true && ( "${arg}" == "pcie_aspm=off" || "${arg}" == "pci=noaer" ) ]]; then
+                continue
+            fi
+            printf 'case " ${GRUB_CMDLINE_LINUX_DEFAULT:-} " in\n'
+            printf '    *" %s "*) ;;\n' "${arg}"
+            printf '    *) GRUB_CMDLINE_LINUX_DEFAULT="${GRUB_CMDLINE_LINUX_DEFAULT:+${GRUB_CMDLINE_LINUX_DEFAULT} }%s" ;;\n' "${arg}"
+            printf 'esac\n'
+        done
+    } > "${tmp_file}"
     sudo install -d -m 0755 /etc/default/grub.d
-    sudo tee "${grub_d}" >/dev/null <<'EOF'
-# PCIe / storage boot policy — added by base-install.sh
-case " ${GRUB_CMDLINE_LINUX_DEFAULT:-} " in
-    *" pcie_aspm=off "*) ;;
-    *) GRUB_CMDLINE_LINUX_DEFAULT="${GRUB_CMDLINE_LINUX_DEFAULT:+${GRUB_CMDLINE_LINUX_DEFAULT} }pcie_aspm=off" ;;
-esac
-case " ${GRUB_CMDLINE_LINUX_DEFAULT:-} " in
-    *" pci=noaer "*) ;;
-    *) GRUB_CMDLINE_LINUX_DEFAULT="${GRUB_CMDLINE_LINUX_DEFAULT:+${GRUB_CMDLINE_LINUX_DEFAULT} }pci=noaer" ;;
-esac
-case " ${GRUB_CMDLINE_LINUX_DEFAULT:-} " in
-    *" pci=realloc=on "*) ;;
-    *) GRUB_CMDLINE_LINUX_DEFAULT="${GRUB_CMDLINE_LINUX_DEFAULT:+${GRUB_CMDLINE_LINUX_DEFAULT} }pci=realloc=on" ;;
-esac
-case " ${GRUB_CMDLINE_LINUX_DEFAULT:-} " in
-    *" pcie_aspm.policy=performance "*) ;;
-    *) GRUB_CMDLINE_LINUX_DEFAULT="${GRUB_CMDLINE_LINUX_DEFAULT:+${GRUB_CMDLINE_LINUX_DEFAULT} }pcie_aspm.policy=performance" ;;
-esac
-case " ${GRUB_CMDLINE_LINUX_DEFAULT:-} " in
-    *" nvme_core.default_ps_max_latency_us=0 "*) ;;
-    *) GRUB_CMDLINE_LINUX_DEFAULT="${GRUB_CMDLINE_LINUX_DEFAULT:+${GRUB_CMDLINE_LINUX_DEFAULT} }nvme_core.default_ps_max_latency_us=0" ;;
-esac
-EOF
-    sudo chown root:root "${grub_d}"
-    sudo chmod 0644 "${grub_d}"
+    sudo install -m 0644 -o root -g root "${tmp_file}" "${grub_d}" \
+        || error "Failed to write ${grub_d}"
+    rm -f "${tmp_file}"
 
     if command -v update-grub &>/dev/null; then
         sudo update-grub >/dev/null \
@@ -768,6 +776,48 @@ EOF
             || warn "update-grub reported warnings while applying ${grub_d}"
     else
         warn "update-grub not found — reboot will not pick up ${grub_d} until grub config is regenerated"
+    fi
+}
+
+# Prints the gpu-dropout installer path from a checkout that also holds the tool.
+find_gpu_dropout_installer() {
+    local script_dir root
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    for root in "${script_dir}/.." "${HOME}/infra"; do
+        if [[ -f "${root}/install/gpu-dropout-install.sh" && -f "${root}/gpucheck/gpu-dropout" ]]; then
+            echo "$(cd "${root}" && pwd)/install/gpu-dropout-install.sh"
+            return 0
+        fi
+    done
+    return 1
+}
+
+install_gpu_dropout() {
+    section "GPU Dropout Recorder"
+    local installer
+    if ! installer="$(find_gpu_dropout_installer)"; then
+        warn "gpu-dropout files not found in this checkout or ~/infra — skipping"
+        return 0
+    fi
+    if sudo bash "${installer}"; then
+        success "gpu-dropout installed; inspect with: sudo gpu-dropout status"
+    else
+        warn "gpu-dropout install failed — rerun: sudo bash ${installer}"
+    fi
+}
+
+remove_gpu_dropout() {
+    section "Removing GPU Dropout Recorder"
+    local installer
+    if [[ ! -e /usr/local/lib/gpu-dropout && ! -f /etc/systemd/system/gpu-dropout.service ]]; then
+        info "gpu-dropout not installed — skipping"
+        return 0
+    fi
+    if installer="$(find_gpu_dropout_installer)"; then
+        sudo bash "${installer}" --uninstall \
+            || warn "gpu-dropout uninstall reported errors"
+    else
+        warn "gpu-dropout-install.sh not found — remove manually: sudo systemctl disable --now gpu-dropout.service"
     fi
 }
 
@@ -1376,6 +1426,7 @@ uninstall_node() {
     echo "  • /etc/ld.so.conf.d/ CUDA library path entries"
     echo "  • GPU fallback recovery systemd/sysctl settings"
     echo "  • PCIe / NVMe boot policy (pcie_aspm=off, pci=noaer, pci=realloc=on, pcie_aspm.policy=performance, nvme_core.default_ps_max_latency_us=0)"
+    echo "  • gpu-dropout recorder (recorded evidence in /var/lib/gpu-dropout is kept)"
     echo "  • GCC update-alternatives entries"
     echo "  • Storage tools: smartmontools, lvm2, mdadm, lsof, ioping"
     echo "  • gpu-burn and infra repos (optional)"
@@ -1551,6 +1602,9 @@ uninstall_node() {
 
     # ── 9.3. Remove PCIe / NVMe boot policy ────────────────────
     remove_pcie_aspm
+
+    # ── 9.4. Remove gpu-dropout recorder (keeps /var/lib/gpu-dropout) ──
+    remove_gpu_dropout
 
     # ── 9.5. Remove shell aliases ─────────────────────────────
     section "Removing Shell Aliases"
@@ -1903,6 +1957,7 @@ main() {
             install_dcgm
         fi
         setup_repos
+        install_gpu_dropout
         validate_install
         if [[ "${SKIP_GPU_STACK}" == false ]]; then
             if [[ "${GPU_STACK_HOLD_AFTER_INSTALL}" == true ]]; then

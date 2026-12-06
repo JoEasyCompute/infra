@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from gpu_dropout_collect import bmc, journal, snapshot, utc
+from gpu_dropout_collect import aer_blockers, bmc, journal, snapshot, utc
 
 UNIT = "gpu-dropout.service"
 STATE = Path("/var/lib/gpu-dropout")
@@ -130,8 +130,10 @@ def report(bundle):
         kernel_cmdline = latest.get("cmdline") or kernel_cmdline
     else:
         print("No PCIe coverage snapshot from this boot.")
-    if re.search(r"(?:^|\s)pci=(?:[^\s,]+,)*noaer(?:,|\s|$)", kernel_cmdline):
-        print("Native AER suppressed on the incident boot. Check current coverage before staging a trial.")
+    blockers = aer_blockers(kernel_cmdline)
+    if blockers:
+        print(f"Native AER blocked on the incident boot by {', '.join(blockers)}. "
+              "Check current coverage before staging a trial.")
     for address, reason in affected.items():
         identity = before.get("gpus", {}).get(address, {}).get("uuid") or "UUID unknown"
         print(f"\n{address} ({identity}) | {reason}")
@@ -374,6 +376,7 @@ def main():
         print(f"Accepted {len(now['gpus'])} GPUs as the known inventory.")
     else:
         from gpu_dropout_grub import cancel
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
         print(cancel(state))
 
 

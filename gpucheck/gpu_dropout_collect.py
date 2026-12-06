@@ -164,14 +164,24 @@ def device_info(device):
     }
 
 
+def aer_blockers(cmdline):
+    """Boot options that stop Linux from owning PCIe error reporting."""
+    blockers = []
+    for arg in (cmdline or "").split():
+        if arg == "pcie_aspm=off":
+            # Without ASPM support, _OSC never requests AER/DPC control.
+            blockers.append(arg)
+        elif arg.startswith("pci=") and "noaer" in arg[4:].split(","):
+            blockers.append("pci=noaer")
+    return sorted(set(blockers))
+
+
 def snapshot():
     boot = read(Path("/proc/sys/kernel/random/boot_id"))
     if boot:
         boot = boot.replace("-", "")
     cmdline = read(Path("/proc/cmdline"))
-    disabled = cmdline is not None and any(
-        arg.startswith("pci=") and "noaer" in arg[4:].split(",") for arg in cmdline.split()
-    )
+    blockers = aer_blockers(cmdline)
     pci = {}
     coverage = {}
     gpu_devices = []
@@ -187,12 +197,13 @@ def snapshot():
                 if port not in pci:
                     pci[port] = device_info(PCI / port)
             active = [port for port in info["path"] if pci[port]["aer_service"]]
-            reason = "No Linux AER service binding observed on this GPU path"
+            reason = ("No Linux AER service on this GPU path; firmware may have kept PCIe "
+                      "error control (check _OSC in the kernel log)")
             status = "unknown"
-            if disabled:
-                status, reason = "disabled", "Effective command line contains pci=noaer"
-            elif active:
+            if active:
                 status, reason = "active", "Linux AER service bound on " + ", ".join(active)
+            elif blockers:
+                status, reason = "disabled", ", ".join(blockers) + " on the command line blocks native AER"
             coverage[device.name] = {"status": status, "evidence": reason, "ports": info["path"]}
     driver_status, gpus = driver_inventory()
     return {

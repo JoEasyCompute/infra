@@ -97,6 +97,14 @@ class ReportTest(unittest.TestCase):
         for value in ("-2h", "2026-12-05 06:00:00 UTC", "2026-12-05 06:00:00"):
             self.assertEqual(collect.journal_time(value), value)
 
+    def test_aer_blockers(self):
+        self.assertEqual(collect.aer_blockers("ro pcie_aspm=off pci=realloc=on pcie_aspm.policy=performance"),
+                         ["pcie_aspm=off"])
+        self.assertEqual(collect.aer_blockers("ro pci=realloc=on,noaer pcie_aspm=off"),
+                         ["pci=noaer", "pcie_aspm=off"])
+        self.assertEqual(collect.aer_blockers("ro pcie_aspm.policy=performance"), [])
+        self.assertEqual(collect.aer_blockers(None), [])
+
     def test_coverage_lines(self):
         lines = CLI["coverage_lines"]({GPU: {"status": "active", "evidence": "bound"}})
         self.assertEqual(lines, [f"  {GPU} active: bound"])

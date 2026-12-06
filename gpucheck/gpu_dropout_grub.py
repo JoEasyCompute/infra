@@ -1,4 +1,4 @@
-"""Stage a consumable AER trial on supported Debian-style GRUB installations."""
+"""Stage a consumable native AER trial on supported Debian-style GRUB installations."""
 
 import fcntl
 import os
@@ -54,15 +54,31 @@ def trial_entry(config, env):
         if re.search(r'''[\\'"#;$]''', args.replace("$vt_handoff", "")):
             raise RuntimeError("The kernel arguments use unsupported GRUB syntax")
 
+    updated = native_aer_args(args)
+    if updated is None:
+        return None
+    start, end = linux[0].span(2)
+    return MARKER + f"menuentry 'GPU dropout AER trial' --id {ENTRY} {{\n" + body[:start] + updated + body[end:] + "}\n"
+
+
+def native_aer_args(args):
+    """Drop the options that block native AER, keeping ASPM disabled by policy.
+
+    pci=noaer disables AER directly. pcie_aspm=off removes ASPM from the _OSC
+    support Linux advertises, so the kernel never requests PCIe error control.
+    """
     def strip_noaer(match):
         remaining = [item for item in match.group(1).split(",") if item != "noaer"]
         return "pci=" + ",".join(remaining) if remaining else ""
 
     updated = re.sub(r'(?<!\S)pci=(\S+)', strip_noaer, args)
-    if updated == args:
+    updated = re.sub(r'(?<!\S)pcie_aspm=off(?!\S)', "", updated)
+    updated = " ".join(updated.split())
+    if updated.split() == args.split():
         return None
-    start, end = linux[0].span(2)
-    return MARKER + f"menuentry 'GPU dropout AER trial' --id {ENTRY} {{\n" + body[:start] + updated + body[end:] + "}\n"
+    if not re.search(r'(?<!\S)pcie_aspm\.policy=', updated):
+        updated += " pcie_aspm.policy=performance"
+    return updated
 
 
 def status(state):

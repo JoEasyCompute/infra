@@ -13,6 +13,7 @@ That drop-in appends `pcie_aspm=off`, `pci=noaer`, `pci=realloc=on`, `pcie_aspm.
 ```bash
 sudo bash install/pcie-aspm.sh --status
 sudo bash install/pcie-aspm.sh --enable
+sudo bash install/pcie-aspm.sh --enable --native-aer
 sudo bash install/pcie-aspm.sh --disable
 ```
 
@@ -20,6 +21,7 @@ sudo bash install/pcie-aspm.sh --disable
 
 - `--status` reports whether the managed drop-in exists and whether the current boot cmdline already contains the managed policy args
 - `--enable` writes the managed drop-in and runs `update-grub`
+- `--enable --native-aer` writes the drop-in without `pcie_aspm=off` and `pci=noaer`, so Linux can own PCIe error reporting (AER/DPC). `pcie_aspm.policy=performance` keeps ASPM off. The drop-in carries a `# Mode: native-aer` marker that `base-install.sh` preserves when re-run. See [gpu-dropout.md](gpu-dropout.md#native-aer)
 - `--disable` removes the managed drop-in and runs `update-grub`
 - changes only affect the next boot after `update-grub` completes
 
