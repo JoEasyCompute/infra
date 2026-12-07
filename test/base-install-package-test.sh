@@ -2,7 +2,7 @@
 # Verify package selection without running installer startup or APT.
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-for fn in apt_get_noninteractive legacy_nvidia_package_removals legacy_nvidia_cfg1_packages prepare_nvidia_driver_transition select_driver_version install_nvidia_stack; do
+for fn in apt_get_noninteractive legacy_nvidia_package_removals prepare_nvidia_driver_transition select_driver_version install_nvidia_stack; do
     eval "$(awk -v name="$fn" '$0 == name "() {" {copy=1} copy {print} copy && /^}$/ {exit}' "${ROOT_DIR}/install/base-install.sh")"
 done
 info() { :; }; section() { :; }; success() { :; }
@@ -24,6 +24,15 @@ APT_CALLS=''
 sudo() {
     APT_CALLS+="$*"$'\n'
     printf 'APT %s\n' "$*"
+    if [[ $1 == dpkg ]]; then
+        echo 'FAIL: dpkg removal before APT has resolved the transaction' >&2
+        return 1
+    fi
+    # Ubuntu CUDA 11.5 packages require a CUDA/NVML provider throughout the transition.
+    if [[ "$*" == *'libnvidia-compute-580-'* && "$*" != *"libnvidia-compute=${DRIVER_VERSION}."* ]]; then
+        echo 'FAIL: removing the 580 compute provider without its replacement' >&2
+        return 1
+    fi
     if [[ "$*" == *cuda-toolkit* && "${DRIVER_VERSION}" == 595 && "$PIN_INSTALLED" != true ]]; then
         echo 'FAIL: 595 dependencies resolved before branch pin was installed' >&2
         return 1
@@ -36,7 +45,8 @@ DRIVER_VERSION=615
 GPU_STACK_INSTALLED_EARLY=false
 KEYRING_CALLED=false
 prepare_nvidia_driver_transition >/dev/null
-[[ $KEYRING_CALLED == true && $APT_CALLS == *'dpkg --remove --force-depends libnvidia-cfg1-580:amd64'* && $APT_CALLS == *'apt-get --simulate install'* && $APT_CALLS == *'libnvidia-cfg1=615.71.09-2ubuntu1'* && $APT_CALLS == *'libnvidia-compute-580-'* && $APT_CALLS == *'nvidia-kernel-common-580-'* && $GPU_STACK_INSTALLED_EARLY == true ]] || { echo 'FAIL: complete driver transition not performed before bootstrap'; exit 1; }
+[[ $KEYRING_CALLED == true && $GPU_STACK_INSTALLED_EARLY == true ]] || { echo 'FAIL: driver transition skipped before bootstrap'; exit 1; }
+[[ $APT_CALLS == *'--simulate install cuda-toolkit'*'install -V -y cuda-toolkit'*'DPkg::Pre-Invoke::=dpkg --remove --force-depends libnvidia-cfg1-580:amd64'* ]] || { echo 'FAIL: cfg1 replacement order'; exit 1; }
 output=$(install_nvidia_stack)
 [[ $output == *'libnvidia-compute=615.71.09-2ubuntu1'* && $output == *'nvidia-dkms-open=615.71.09-2ubuntu1'* ]] || { echo 'FAIL: modern driver package names/version'; exit 1; }
 [[ $output == *'libnvidia-compute-580-'* && $output == *'nvidia-dkms-580-open-'* && $output == *'nvidia-kernel-common-580-'* ]] || { echo 'FAIL: old driver packages not removed in apt transactions'; exit 1; }
@@ -71,7 +81,18 @@ sudo() {
 }
 if output=$(install_nvidia_stack 2>&1); then echo 'FAIL: unresolved stack accepted'; exit 1; fi
 [[ $output == *'apt-get install -V -y nvidia-driver-pinning-595'* ]]
-[[ $output != *'DRIVER INSTALL CALLED'* ]]
+[[ $output != *'DRIVER INSTALL CALLED'* && $output != *'dpkg --remove'* ]]
+# Repair an interrupted transition and inventory the restored cfg1 before pinning.
+sudo() {
+    printf 'APT %s\n' "$*"
+    case "$*" in
+        *'apt-get check '*) return 1 ;;
+        *'apt-get --no-remove --fix-broken install -y'*) MOCK_INSTALLED_NVIDIA+=$'\ninstalled libnvidia-cfg1-580:amd64 580.1' ;;
+    esac
+}
+MOCK_INSTALLED_NVIDIA='installed libnvidia-compute-580 580.1'
+output=$(install_nvidia_stack)
+[[ $output == *'--simulate --no-remove --fix-broken install'*'--no-remove --fix-broken install -y'*'nvidia-driver-pinning-595'*'DPkg::Pre-Invoke::=dpkg --remove --force-depends libnvidia-cfg1-580:amd64'* ]]
 DRIVER_VERSION=615
 apt-cache() {
     if [[ $* == 'madison cudnn9-cuda-13-4' ]]; then

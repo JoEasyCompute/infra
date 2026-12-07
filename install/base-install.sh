@@ -453,12 +453,6 @@ legacy_nvidia_package_removals() {
             && $2 ~ /-[0-9][0-9][0-9](-|:|$)/ {print $2 "-"}'
 }
 
-legacy_nvidia_cfg1_packages() {
-    dpkg-query -W -f='${db:Status-Status} ${binary:Package}\n' 2>/dev/null \
-        | awk '$1 ~ /^(installed|unpacked|half-installed|half-configured|triggers-awaited|triggers-pending)$/ \
-            && $2 ~ /^libnvidia-cfg1-[0-9][0-9][0-9](:|$)/ {print $2}'
-}
-
 prepare_nvidia_driver_transition() {
     (( DRIVER_VERSION >= 590 )) || return 0
 
@@ -1135,56 +1129,46 @@ install_nvidia_stack() {
         )
     fi
 
-    local -a driver_packages=() obsolete_driver_removals=() pin_packages=()
-    local has_legacy_driver_packages=false
+    local -a driver_packages=() cfg1_conflicts=()
     if (( DRIVER_VERSION >= 590 )); then
         # NVIDIA's Ubuntu packages no longer include the branch in their names.
         # The branch pin must be installed in a separate transaction before
         # APT resolves the driver's exact-version dependencies.
-        local package_version package
+        local package_version legacy_removals removal pin="nvidia-driver-pinning-${DRIVER_VERSION}"
         package_version=$(apt-cache madison libnvidia-compute \
             | awk -v branch="${DRIVER_VERSION}" '$3 ~ "^" branch "[.]" {print $3}' \
             | sort -Vr | awk 'NR == 1 {print}')
         [[ -n "${package_version}" ]] \
             || error "NVIDIA branch ${DRIVER_VERSION} is unavailable in the configured APT repositories."
 
-        # The branch-suffixed and generic cfg1 packages may own the same
-        # shared library without declaring a replace relationship. Remove the
-        # old owner before APT unpacks the generic package.
-        while IFS= read -r package; do
-            [[ -z "${package}" ]] && continue
-            info "Removing conflicting legacy package ${package} before configuring driver ${DRIVER_VERSION}"
-            sudo dpkg --remove --force-depends "${package}" \
-                || error "Failed to remove conflicting legacy package ${package}."
-        done < <(legacy_nvidia_cfg1_packages)
-
-        while IFS= read -r removal; do
-            if [[ -n "${removal}" ]]; then
-                obsolete_driver_removals+=("${removal}")
-                has_legacy_driver_packages=true
-            fi
-        done < <(legacy_nvidia_package_removals)
-
-        pin_packages=("nvidia-driver-pinning-${DRIVER_VERSION}")
-        if [[ "${has_legacy_driver_packages}" == true ]]; then
-            # Repair an inconsistent old branch in the same transaction as
-            # the generic cfg1 package required by nvidia-persistenced.
-            pin_packages+=("libnvidia-cfg1=${package_version}" "${obsolete_driver_removals[@]}")
-            info "Repairing installed NVIDIA packages while configuring branch ${DRIVER_VERSION}"
-        else
-            info "Configuring NVIDIA branch ${DRIVER_VERSION} before resolving driver dependencies"
-        fi
-        apt_get_noninteractive --simulate install "${pin_packages[@]}" \
-            || error "APT cannot resolve NVIDIA branch pin ${DRIVER_VERSION}."
-        apt_get_noninteractive install -V -y "${pin_packages[@]}" \
-            || error "Failed to configure NVIDIA branch pin ${DRIVER_VERSION}."
-        # The branch pin remains active if the subsequent stack simulation fails.
-        # Old branch packages were removed by the pin transaction above.
-        obsolete_driver_removals=()
         driver_packages=(
             "libnvidia-compute=${package_version}"
             "nvidia-dkms-open=${package_version}"
         )
+        legacy_removals=$(legacy_nvidia_package_removals) || error "Cannot inspect installed NVIDIA packages."
+        if [[ -n "${legacy_removals}" ]] && ! apt_get_noninteractive check; then
+            # A previous forced cfg1 removal can leave APT unable to resolve
+            # even the pin. Restore missing dependencies before planning again.
+            apt_get_noninteractive --simulate --no-remove --fix-broken install \
+                || error "APT cannot repair the interrupted installation without removing packages."
+            apt_get_noninteractive --no-remove --fix-broken install -y \
+                || error "Failed to restore package consistency before the driver update."
+            legacy_removals=$(legacy_nvidia_package_removals) || error "Cannot inspect repaired NVIDIA packages."
+        fi
+        while IFS= read -r removal; do
+            [[ -n "${removal}" ]] || continue
+            driver_packages+=("${removal}")
+            case "${removal}" in
+                libnvidia-cfg1-[0-9][0-9][0-9]-|libnvidia-cfg1-[0-9][0-9][0-9]:*-)
+                    cfg1_conflicts+=("${removal%-}") ;;
+            esac
+        done <<< "${legacy_removals}"
+
+        info "Configuring NVIDIA branch ${DRIVER_VERSION} before resolving driver dependencies"
+        apt_get_noninteractive --simulate install "${pin}" \
+            || error "APT cannot resolve NVIDIA branch pin ${DRIVER_VERSION}."
+        apt_get_noninteractive install -V -y "${pin}" \
+            || error "Failed to configure NVIDIA branch pin ${DRIVER_VERSION}."
         info "Using NVIDIA compute packages ${package_version} (includes nvidia-smi)"
     else
         driver_packages=(
@@ -1195,14 +1179,18 @@ install_nvidia_stack() {
         info "Adding nvidia-utils-${DRIVER_VERSION} for nvidia-smi and related tools"
     fi
 
-    apt_get_noninteractive --simulate install \
-        "cuda-toolkit-${CUDA_TOOLKIT_VERSION}" "${driver_packages[@]}" \
-        "${cudnn_packages[@]}" nvtop \
+    local -a stack_packages=("cuda-toolkit-${CUDA_TOOLKIT_VERSION}" "${driver_packages[@]}" "${cudnn_packages[@]}" nvtop)
+    apt_get_noninteractive --simulate install "${stack_packages[@]}" \
         || error "APT cannot resolve the requested GPU update. Review conflicts above before changing packages; do not run the full host --uninstall."
 
-    apt_get_noninteractive install -V -y \
-        "cuda-toolkit-${CUDA_TOOLKIT_VERSION}" "${driver_packages[@]}" \
-        "${cudnn_packages[@]}" nvtop \
+    if (( ${#cfg1_conflicts[@]} )); then
+        # Old and new cfg1 can own the same library. A transaction-local hook
+        # runs after APT resolves and downloads the stack, before dpkg unpacks
+        # it. A separate removal here would break APT's next dependency solve.
+        info "Replacing conflicting legacy cfg1 package(s): ${cfg1_conflicts[*]}"
+        stack_packages+=(-o "DPkg::Pre-Invoke::=dpkg --remove --force-depends ${cfg1_conflicts[*]}")
+    fi
+    apt_get_noninteractive install -V -y "${stack_packages[@]}" \
         || error "NVIDIA stack install failed — check apt output above"
     success "NVIDIA stack installed"
     check_nvidia_reboot

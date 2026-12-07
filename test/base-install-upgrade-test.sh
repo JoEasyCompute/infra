@@ -3,7 +3,7 @@
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="${ROOT_DIR}/install/base-install.sh"
-for fn in apt_get_noninteractive nvidia_driver_snapshot plan_nvidia_update check_nvidia_reboot install_nvidia_stack offer_reboot; do
+for fn in apt_get_noninteractive legacy_nvidia_package_removals nvidia_driver_snapshot plan_nvidia_update check_nvidia_reboot install_nvidia_stack offer_reboot; do
     eval "$(awk -v name="$fn" '$0 == name "() {" {copy=1} copy {print} copy && /^}$/ {exit}' "$SCRIPT")"
 done
 info() { echo "$*"; }
@@ -57,6 +57,7 @@ apt-cache() {
     fi
 }
 sudo() {
+    if [[ "$*" == *"apt-get check "* ]]; then return 0; fi
     if [[ "$*" == *--simulate* ]]; then return 1; fi
     echo 'MUTATING APT CALLED'; return 0
 }
