@@ -54,7 +54,7 @@ DAEMON_JSON="/etc/docker/daemon.json"
 
 # Known-good GPG fingerprints
 DOCKER_GPG_FP="9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
-NVIDIA_GPG_FP="EB693B3035CD5710E2317D3F04025462 7A305A5C"  # spaces OK for display
+NVIDIA_GPG_FP="C95B321B61E88C1809C4F759DDCAE044F796ECB0"
 
 # -----------------------------------------------------------------------------
 # Colours & helpers
