@@ -54,7 +54,9 @@ restore_sysrq() {
     fi
 }
 
-trap restore_sysrq EXIT INT TERM
+trap restore_sysrq EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 while [[ $# -gt 0 ]]; do
     case "$1" in

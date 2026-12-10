@@ -12,25 +12,26 @@ It is intended for Ubuntu desktop-style hosts where you want the current sudo us
 
 ```bash
 sudo ./install/autologin.sh --enable
+sudo ./install/autologin.sh --enable --session plasma   # optional SDDM session override
 sudo ./install/autologin.sh --disable
-sudo ./install/autologin.sh --status
+./install/autologin.sh --status
 ```
 
 ## How It Picks The User
 
-By default, the script uses the invoking `sudo` user:
+For `--enable`, the script uses the invoking `sudo` user by default:
 
 - `SUDO_USER` when present
 - otherwise `logname`
 - or `--user <name>` if you want to override the detected account
 
-`root` autologin is intentionally not supported.
+`root` autologin is intentionally not supported. `--disable` and `--status` do not require `--user` when run as `root`.
 
 ## What It Changes
 
-- GDM3: writes a managed block into `/etc/gdm3/custom.conf`
+- GDM3: updates the existing `[daemon]` section in `/etc/gdm3/custom.conf` with a managed block
 - LightDM: writes `/etc/lightdm/lightdm.conf.d/99-infra-autologin.conf`
-- SDDM: writes `/etc/sddm.conf.d/99-infra-autologin.conf`
+- SDDM: writes `/etc/sddm.conf.d/99-infra-autologin.conf` (auto-detecting an installed Wayland/X11 `.desktop` session or using `--session <name>`)
 
 Disabling autologin removes the managed snippet or file again.
 

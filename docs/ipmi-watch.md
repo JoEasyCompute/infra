@@ -4,7 +4,7 @@
 
 ## Targets
 
-`/opt/ipmi-watch/targets.csv`, one line per server, no header needed (lines starting with `#` are skipped):
+`/opt/ipmi-watch/targets.csv`, one line per server (an optional `ipmi_ip,hostname,server_ip` header, UTF-8 BOM, CRLF line endings, and `#` comment lines are automatically handled):
 
 ```text
 <ipmi_ip>,<hostname>,<server_ip>
@@ -34,7 +34,7 @@ IPMI_PASS=<from the password manager>
 
 The script refuses a file that isn't owned by the user running it or that group or others can read. The file is parsed as data, never sourced. The password goes to `ipmitool` through the `IPMI_PASSWORD` environment variable with `-E`, not `-P`, so it doesn't appear in `ps` output.
 
-Optional: `IPMI_WATCH_MAIL_TO=<address>` sets the alert recipient.
+Optional: `IPMI_WATCH_MAIL_TO=<address>` sets the alert recipient. Alert counts are only incremented and persisted after `mail` succeeds, so failed mail deliveries retry on the next run. Prometheus metrics are written grouped by metric family with standard label escaping (`\\`, `\"`, `\n`).
 
 ## Metrics
 

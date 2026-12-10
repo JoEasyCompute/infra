@@ -24,6 +24,7 @@ import csv
 import datetime as dt
 import json
 import pathlib
+import shlex
 import subprocess
 import sys
 import time
@@ -130,36 +131,66 @@ def ssh_run(host: Host, ssh_user: str, command: str, dry_run: bool) -> subproces
 
 
 def start_server(host: Host, args: argparse.Namespace) -> None:
-    cmd = (
-        f"sudo bash -lc \"nohup '{args.remote_script}' --server --port '{args.port}' "
-        f">/tmp/network-test-server-{args.port}.log 2>&1 </dev/null & "
-        f"echo \\$! >/tmp/network-test-server-{args.port}.pid\""
+    remote_script = shlex.quote(args.remote_script)
+    port_q = shlex.quote(str(args.port))
+    log_path = shlex.quote(f"/tmp/network-test-server-{args.port}.log")
+    pid_path = shlex.quote(f"/tmp/network-test-server-{args.port}.pid")
+    inner = (
+        f"setsid {remote_script} --server --port {port_q} "
+        f">{log_path} 2>&1 </dev/null & "
+        f"pid=$!; echo \"$pid\" >{pid_path}"
     )
+    cmd = f"sudo bash -lc {shlex.quote(inner)}"
     result = ssh_run(host, args.ssh_user, cmd, args.dry_run)
     if result and result.returncode != 0:
         die(f"Failed to start remote server on {host.ssh_host}")
     if not args.dry_run:
         time.sleep(args.server_warmup)
+        check_inner = (
+            f"pid=$(cat {pid_path} 2>/dev/null || true); "
+            f"[[ -n \"$pid\" ]] && kill -0 \"$pid\" 2>/dev/null"
+        )
+        check_cmd = f"sudo bash -lc {shlex.quote(check_inner)}"
+        check_res = ssh_run(host, args.ssh_user, check_cmd, False)
+        if check_res and check_res.returncode != 0:
+            die(f"Remote server on {host.ssh_host} failed to stay running (see /tmp/network-test-server-{args.port}.log)")
 
 
-def stop_server(host: Host, args: argparse.Namespace) -> None:
-    cmd = (
-        f"sudo bash -lc 'if [[ -f /tmp/network-test-server-{args.port}.pid ]]; then "
-        f"kill \"$(cat /tmp/network-test-server-{args.port}.pid)\" 2>/dev/null || true; "
-        f"rm -f /tmp/network-test-server-{args.port}.pid; fi'"
+def stop_server(host: Host, args: argparse.Namespace, best_effort: bool = False) -> None:
+    pid_path = shlex.quote(f"/tmp/network-test-server-{args.port}.pid")
+    inner = (
+        f"if [[ -f {pid_path} ]]; then "
+        f"pid=$(cat {pid_path} 2>/dev/null || true); "
+        f"if [[ -n \"$pid\" ]]; then "
+        f"kill -TERM -- \"-$pid\" 2>/dev/null || kill -TERM \"$pid\" 2>/dev/null || true; "
+        f"sleep 0.5; "
+        f"kill -KILL -- \"-$pid\" 2>/dev/null || kill -KILL \"$pid\" 2>/dev/null || true; "
+        f"fi; "
+        f"rm -f {pid_path}; fi"
     )
+    cmd = f"sudo bash -lc {shlex.quote(inner)}"
     result = ssh_run(host, args.ssh_user, cmd, args.dry_run)
     if result and result.returncode != 0:
-        die(f"Failed to stop remote server on {host.ssh_host}")
+        if best_effort:
+            log(f"WARNING: Failed to stop remote server on {host.ssh_host}")
+        else:
+            die(f"Failed to stop remote server on {host.ssh_host}")
 
 
 def run_client(src: Host, dst: Host, args: argparse.Namespace) -> subprocess.Popen[str] | None:
-    cmd = (
-        f"sudo '{args.remote_script}' --client '{dst.target_ip}' "
-        f"--port '{args.port}' --duration '{args.duration}'"
-    )
+    parts = [
+        "sudo",
+        shlex.quote(args.remote_script),
+        "--client",
+        shlex.quote(dst.target_ip),
+        "--port",
+        shlex.quote(str(args.port)),
+        "--duration",
+        shlex.quote(str(args.duration)),
+    ]
     if args.stress:
-        cmd += " --stress"
+        parts.append("--stress")
+    cmd = " ".join(parts)
 
     if args.dry_run:
         log(f"DRY RUN client on {src.ssh_host}: {cmd}")
@@ -198,27 +229,36 @@ def skip_reason(src: Host, dst: Host, group_mode: str) -> str:
 def run_pair_batch(pairs: list[tuple[Host, Host]], label: str, args: argparse.Namespace) -> None:
     started: list[Host] = []
     procs: list[subprocess.Popen[str]] = []
-
-    for src, dst in pairs:
-        if not pair_allowed(src, dst, args.group_mode):
-            reason = skip_reason(src, dst, args.group_mode)
-            log(f"SKIP {label} {src.ssh_host} -> {dst.ssh_host} due to {reason}")
-            continue
-
-        log(f"{label} {src.ssh_host} -> {dst.ssh_host} ({dst.target_ip})")
-        start_server(dst, args)
-        started.append(dst)
-        proc = run_client(src, dst, args)
-        if proc is not None:
-            procs.append(proc)
-
     rc = 0
-    for proc in procs:
-        if proc.wait() != 0:
-            rc = 1
 
-    for host in started:
-        stop_server(host, args)
+    try:
+        for src, dst in pairs:
+            if not pair_allowed(src, dst, args.group_mode):
+                reason = skip_reason(src, dst, args.group_mode)
+                log(f"SKIP {label} {src.ssh_host} -> {dst.ssh_host} due to {reason}")
+                continue
+
+            log(f"{label} {src.ssh_host} -> {dst.ssh_host} ({dst.target_ip})")
+            start_server(dst, args)
+            started.append(dst)
+            proc = run_client(src, dst, args)
+            if proc is not None:
+                procs.append(proc)
+
+        for proc in procs:
+            if proc.wait() != 0:
+                rc = 1
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        for host in started:
+            stop_server(host, args, best_effort=True)
 
     if rc != 0:
         die(f"One or more runs failed in {label}")
@@ -461,6 +501,12 @@ def write_summary(hosts: list[Host], args: argparse.Namespace) -> None:
 
 def main() -> None:
     args = parse_args()
+    if not (1 <= args.port <= 65535):
+        die("--port must be between 1 and 65535")
+    if args.duration < 1:
+        die("--duration must be >= 1")
+    if args.server_warmup < 0:
+        die("--server-warmup must be >= 0")
     if args.within_each_group and args.group_mode != "within":
         die("--within-each-group requires --group-mode within")
     group_filter = {item.strip() for item in args.groups.split(",") if item.strip()}

@@ -2,9 +2,7 @@
 
 set -euo pipefail
 
-if [[ "${EUID}" -ne 0 ]]; then
-    exec sudo -E "$0" "$@"
-fi
+ORIGINAL_ARGS=("$@")
 
 RED='\033[0;31m'; YELLOW='\033[1;33m'; GREEN='\033[0;32m'
 CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
@@ -17,6 +15,8 @@ section() { echo -e "\n${BOLD}${CYAN}-- $* --${NC}"; }
 ACTION=""
 TARGET_USER=""
 TARGET_DM="auto"
+TARGET_SESSION=""
+TARGET_HOME=""
 
 usage() {
     cat <<EOF
@@ -29,6 +29,7 @@ Options:
   --user <name>          Target user (default: invoking sudo user)
   --dm <auto|gdm3|lightdm|sddm>
                          Display manager to manage (default: auto-detect)
+  --session <name>       Desktop session name for SDDM (default: auto-detect)
   -h, --help             Show this help
 
 Examples:
@@ -55,6 +56,11 @@ while [[ $# -gt 0 ]]; do
             [[ -n "${TARGET_DM}" ]] || error "--dm requires a value"
             shift 2
             ;;
+        --session)
+            TARGET_SESSION="${2:-}"
+            [[ -n "${TARGET_SESSION}" ]] || error "--session requires a value"
+            shift 2
+            ;;
         -h|--help) usage ;;
         *) error "Unknown option: $1" ;;
     esac
@@ -62,18 +68,31 @@ done
 
 [[ -n "${ACTION}" ]] || error "Specify --enable, --disable, or --status"
 
+if [[ "${ACTION}" != "status" && "${EUID:-$(id -u)}" -ne 0 ]]; then
+    exec sudo -E "$0" "${ORIGINAL_ARGS[@]}"
+fi
+
 if [[ -z "${TARGET_USER}" ]]; then
     TARGET_USER="${SUDO_USER:-}"
     if [[ -z "${TARGET_USER}" || "${TARGET_USER}" == "root" ]]; then
         TARGET_USER="$(logname 2>/dev/null || true)"
+        [[ "${TARGET_USER}" == "root" ]] && TARGET_USER=""
     fi
 fi
 
-[[ -n "${TARGET_USER}" ]] || error "Unable to determine target user. Re-run with --user <name>."
-[[ "${TARGET_USER}" != "root" ]] || error "Autologin for root is not supported."
-
-TARGET_HOME="$(getent passwd "${TARGET_USER}" | awk -F: '{print $6}')"
-[[ -n "${TARGET_HOME}" ]] || error "Unable to determine home directory for ${TARGET_USER}"
+if [[ "${ACTION}" == "enable" ]]; then
+    [[ -n "${TARGET_USER}" ]] || error "Unable to determine target user. Re-run with --user <name>."
+    [[ "${TARGET_USER}" != "root" ]] || error "Autologin for root is not supported."
+    PASSWD_ENTRY="$(getent passwd "${TARGET_USER}" || true)"
+    [[ -n "${PASSWD_ENTRY}" ]] || error "User not found: ${TARGET_USER}"
+    TARGET_HOME="$(awk -F: '{print $6}' <<< "${PASSWD_ENTRY}")"
+    [[ -n "${TARGET_HOME}" ]] || error "Unable to determine home directory for ${TARGET_USER}"
+elif [[ -n "${TARGET_USER}" ]]; then
+    PASSWD_ENTRY="$(getent passwd "${TARGET_USER}" || true)"
+    if [[ -n "${PASSWD_ENTRY}" ]]; then
+        TARGET_HOME="$(awk -F: '{print $6}' <<< "${PASSWD_ENTRY}")"
+    fi
+fi
 
 GDM_CONF="/etc/gdm3/custom.conf"
 LIGHTDM_CONF="/etc/lightdm/lightdm.conf.d/99-infra-autologin.conf"
@@ -92,20 +111,22 @@ detect_display_manager() {
                 lightdm.service) TARGET_DM="lightdm" ;;
                 sddm.service) TARGET_DM="sddm" ;;
             esac
-            if [[ "${TARGET_DM}" == "auto" ]] && systemctl is-active --quiet gdm3.service 2>/dev/null; then
-                TARGET_DM="gdm3"
-            elif [[ "${TARGET_DM}" == "auto" ]] && systemctl is-active --quiet lightdm.service 2>/dev/null; then
-                TARGET_DM="lightdm"
-            elif [[ "${TARGET_DM}" == "auto" ]] && systemctl is-active --quiet sddm.service 2>/dev/null; then
-                TARGET_DM="sddm"
-            elif [[ -f "${GDM_CONF}" ]] || dpkg -s gdm3 &>/dev/null; then
-                TARGET_DM="gdm3"
-            elif [[ -d /etc/lightdm ]] || dpkg -s lightdm &>/dev/null; then
-                TARGET_DM="lightdm"
-            elif [[ -d /etc/sddm.conf.d ]] || dpkg -s sddm &>/dev/null; then
-                TARGET_DM="sddm"
-            else
-                error "No supported display manager detected (gdm3, lightdm, or sddm)"
+            if [[ "${TARGET_DM}" == "auto" ]]; then
+                if systemctl is-active --quiet gdm3.service 2>/dev/null; then
+                    TARGET_DM="gdm3"
+                elif systemctl is-active --quiet lightdm.service 2>/dev/null; then
+                    TARGET_DM="lightdm"
+                elif systemctl is-active --quiet sddm.service 2>/dev/null; then
+                    TARGET_DM="sddm"
+                elif [[ -f "${GDM_CONF}" ]] || dpkg -s gdm3 &>/dev/null; then
+                    TARGET_DM="gdm3"
+                elif [[ -d /etc/lightdm ]] || dpkg -s lightdm &>/dev/null; then
+                    TARGET_DM="lightdm"
+                elif [[ -d /etc/sddm.conf.d ]] || dpkg -s sddm &>/dev/null; then
+                    TARGET_DM="sddm"
+                else
+                    error "No supported display manager detected (gdm3, lightdm, or sddm)"
+                fi
             fi
             ;;
         gdm3|lightdm|sddm)
@@ -135,27 +156,59 @@ status_gdm() {
         echo "GDM: disabled (config file not present)"
         return
     fi
-    if grep -Eq "^AutomaticLogin=${TARGET_USER}$" "${GDM_CONF}" && grep -Eq "^AutomaticLoginEnable=true$" "${GDM_CONF}"; then
-        echo "GDM: enabled for ${TARGET_USER}"
+    local configured_user=""
+    if grep -Eqi "^[[:space:]]*AutomaticLoginEnable[[:space:]]*=[[:space:]]*true[[:space:]]*$" "${GDM_CONF}"; then
+        configured_user="$(sed -nE 's/^[[:space:]]*AutomaticLogin[[:space:]]*=[[:space:]]*([^[:space:]]+)[[:space:]]*$/\1/p' "${GDM_CONF}" | tail -n1)"
+    fi
+    if [[ -n "${configured_user}" ]]; then
+        if [[ -z "${TARGET_USER}" || "${configured_user}" == "${TARGET_USER}" ]]; then
+            echo "GDM: enabled for ${configured_user}"
+        else
+            echo "GDM: enabled for ${configured_user} (target user: ${TARGET_USER})"
+        fi
     else
-        echo "GDM: disabled or configured for a different user"
+        echo "GDM: disabled"
     fi
 }
 
 enable_gdm() {
-    local tmp
+    local tmp tmp_out
     tmp="$(mktemp)"
+    tmp_out="$(mktemp)"
     install -d -m 0755 /etc/gdm3
     strip_managed_block "${GDM_CONF}" "${tmp}"
-    {
-        printf '\n%s\n' "${MANAGED_BEGIN}"
-        printf '[daemon]\n'
-        printf 'AutomaticLoginEnable=true\n'
-        printf 'AutomaticLogin=%s\n' "${TARGET_USER}"
-        printf '%s\n' "${MANAGED_END}"
-    } >> "${tmp}"
-    install -m 0644 -o root -g root "${tmp}" "${GDM_CONF}"
-    rm -f "${tmp}"
+    if grep -Eq '^[[:space:]]*\[daemon\][[:space:]]*$' "${tmp}"; then
+        awk -v begin="${MANAGED_BEGIN}" -v end="${MANAGED_END}" -v user="${TARGET_USER}" '
+            BEGIN { in_daemon = 0; inserted = 0 }
+            /^[[:space:]]*\[.*\][[:space:]]*$/ {
+                in_daemon = ($0 ~ /^[[:space:]]*\[daemon\][[:space:]]*$/)
+                print
+                if (in_daemon && !inserted) {
+                    print begin
+                    print "AutomaticLoginEnable=true"
+                    print "AutomaticLogin=" user
+                    print end
+                    inserted = 1
+                }
+                next
+            }
+            in_daemon && /^[[:space:]]*(AutomaticLoginEnable|AutomaticLogin)[[:space:]]*=/ {
+                next
+            }
+            { print }
+        ' "${tmp}" > "${tmp_out}"
+    else
+        cp "${tmp}" "${tmp_out}"
+        {
+            printf '\n%s\n' "${MANAGED_BEGIN}"
+            printf '[daemon]\n'
+            printf 'AutomaticLoginEnable=true\n'
+            printf 'AutomaticLogin=%s\n' "${TARGET_USER}"
+            printf '%s\n' "${MANAGED_END}"
+        } >> "${tmp_out}"
+    fi
+    install -m 0644 -o root -g root "${tmp_out}" "${GDM_CONF}"
+    rm -f "${tmp}" "${tmp_out}"
     success "Enabled GDM autologin for ${TARGET_USER}"
 }
 
@@ -177,10 +230,18 @@ disable_gdm() {
 }
 
 status_lightdm() {
-    if [[ -f "${LIGHTDM_CONF}" ]] && grep -Eq "^[[:space:]]*autologin-user=${TARGET_USER}$" "${LIGHTDM_CONF}"; then
-        echo "LightDM: enabled for ${TARGET_USER}"
+    local configured_user=""
+    if [[ -f "${LIGHTDM_CONF}" ]]; then
+        configured_user="$(sed -nE 's/^[[:space:]]*autologin-user[[:space:]]*=[[:space:]]*([^[:space:]]+)[[:space:]]*$/\1/p' "${LIGHTDM_CONF}" | tail -n1)"
+    fi
+    if [[ -n "${configured_user}" ]]; then
+        if [[ -z "${TARGET_USER}" || "${configured_user}" == "${TARGET_USER}" ]]; then
+            echo "LightDM: enabled for ${configured_user}"
+        else
+            echo "LightDM: enabled for ${configured_user} (target user: ${TARGET_USER})"
+        fi
     else
-        echo "LightDM: disabled or configured for a different user"
+        echo "LightDM: disabled"
     fi
 }
 
@@ -208,22 +269,53 @@ disable_lightdm() {
 }
 
 status_sddm() {
-    if [[ -f "${SDDM_CONF}" ]] && grep -Eq "^[[:space:]]*User=${TARGET_USER}$" "${SDDM_CONF}"; then
-        echo "SDDM: enabled for ${TARGET_USER}"
-    else
-        echo "SDDM: disabled or configured for a different user"
+    local configured_user=""
+    if [[ -f "${SDDM_CONF}" ]]; then
+        configured_user="$(sed -nE 's/^[[:space:]]*User[[:space:]]*=[[:space:]]*([^[:space:]]+)[[:space:]]*$/\1/p' "${SDDM_CONF}" | tail -n1)"
     fi
+    if [[ -n "${configured_user}" ]]; then
+        if [[ -z "${TARGET_USER}" || "${configured_user}" == "${TARGET_USER}" ]]; then
+            echo "SDDM: enabled for ${configured_user}"
+        else
+            echo "SDDM: enabled for ${configured_user} (target user: ${TARGET_USER})"
+        fi
+    else
+        echo "SDDM: disabled"
+    fi
+}
+
+detect_sddm_session() {
+    if [[ -n "${TARGET_SESSION}" ]]; then
+        printf '%s\n' "${TARGET_SESSION%.desktop}"
+        return 0
+    fi
+    local dir f
+    for dir in /usr/share/wayland-sessions /usr/share/xsessions; do
+        [[ -d "${dir}" ]] || continue
+        for f in "${dir}"/*.desktop; do
+            [[ -f "${f}" ]] || continue
+            basename "${f}" .desktop
+            return 0
+        done
+    done
+    return 0
 }
 
 enable_sddm() {
     install -d -m 0755 /etc/sddm.conf.d
-    local tmp
+    local tmp session
     tmp="$(mktemp)"
-    cat > "${tmp}" <<EOF
-[Autologin]
-User=${TARGET_USER}
-Relogin=false
-EOF
+    session="$(detect_sddm_session)"
+    {
+        printf '[Autologin]\n'
+        printf 'User=%s\n' "${TARGET_USER}"
+        if [[ -n "${session}" ]]; then
+            printf 'Session=%s\n' "${session}"
+        else
+            warn "No desktop session found in /usr/share/wayland-sessions or /usr/share/xsessions; pass --session <name> if SDDM requires Session="
+        fi
+        printf 'Relogin=false\n'
+    } > "${tmp}"
     install -m 0644 -o root -g root "${tmp}" "${SDDM_CONF}"
     rm -f "${tmp}"
     success "Enabled SDDM autologin for ${TARGET_USER}"
@@ -241,9 +333,13 @@ disable_sddm() {
 detect_display_manager
 
 section "Desktop Autologin"
-info "Target user: ${TARGET_USER}"
+if [[ -n "${TARGET_USER}" ]]; then
+    info "Target user: ${TARGET_USER}"
+fi
 info "Display manager: ${TARGET_DM}"
-info "Home directory: ${TARGET_HOME}"
+if [[ -n "${TARGET_HOME}" ]]; then
+    info "Home directory: ${TARGET_HOME}"
+fi
 
 case "${ACTION}" in
     status)

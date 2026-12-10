@@ -118,19 +118,30 @@ log_json() {
     local ts
     ts="$(date -Iseconds)"
 
+    # Escape JSON string helper
+    _json_escape() {
+        local s="$1"
+        s="${s//\\/\\\\}"
+        s="${s//\"/\\\"}"
+        s="${s//$'\n'/\\n}"
+        s="${s//$'\r'/\\r}"
+        s="${s//$'\t'/\\t}"
+        printf '%s' "$s"
+    }
+
     # Build JSON object
-    local json="{\"timestamp\":\"${ts}\",\"event\":\"${event}\""
+    local json="{\"timestamp\":\"$(_json_escape "${ts}")\",\"event\":\"$(_json_escape "${event}")\""
     while [[ $# -ge 2 ]]; do
         local key="$1"
         local value="$2"
         shift 2
-        # Escape quotes in value
-        value="${value//\"/\\\"}"
-        # Check if value is numeric
-        if [[ "$value" =~ ^-?[0-9]+\.?[0-9]*$ ]]; then
-            json="${json},\"${key}\":${value}"
+        local esc_key
+        esc_key="$(_json_escape "${key}")"
+        # Check if value is a valid JSON number
+        if [[ "$value" =~ ^-?(0|[1-9][0-9]*)(\.[0-9]+)?$ ]]; then
+            json="${json},\"${esc_key}\":${value}"
         else
-            json="${json},\"${key}\":\"${value}\""
+            json="${json},\"${esc_key}\":\"$(_json_escape "${value}")\""
         fi
     done
     json="${json}}"
@@ -228,12 +239,14 @@ get_primary_interface() {
         iface=$(ip -o link show | awk -F': ' '$2 !~ /lo|docker|br-|veth|virbr/ && /state UP/ {print $2; exit}')
     fi
 
-    echo "$iface"
+    echo "${iface%%@*}"
 }
 
 get_interface_for_target() {
     local target="$1"
-    ip route get "$target" 2>/dev/null | grep -oP 'dev \K\S+' | head -1
+    local iface
+    iface=$(ip route get "$target" 2>/dev/null | grep -oP 'dev \K\S+' | head -1)
+    echo "${iface%%@*}"
 }
 
 #-------------------------------------------------------------------------------
@@ -253,6 +266,7 @@ run_discovery() {
     while IFS= read -r line; do
         local iface state mtu
         iface=$(echo "$line" | awk -F': ' '{print $2}')
+        iface="${iface%%@*}"
         [[ "$iface" =~ ^(lo|docker|br-|veth|virbr) ]] && continue
 
         state=$(ip -o link show "$iface" 2>/dev/null | grep -oP 'state \K\S+')
@@ -322,27 +336,55 @@ report_interface_errors() {
         return
     fi
 
-    # Parse and compare before/after
+    # Parse and compare before/after (split on last ':' to handle multi-colon names and tabs)
     local has_new_errors=false
+    local delta_lines
+    delta_lines=$(awk '
+        function trim(s) {
+            sub(/^[[:space:]]+/, "", s)
+            sub(/[[:space:]]+$/, "", s)
+            return s
+        }
+        function parse_line(line, out,    pos) {
+            pos = match(line, /:[^:]*$/)
+            if (!pos) return 0
+            out["name"] = trim(substr(line, 1, pos - 1))
+            out["val"]  = trim(substr(line, pos + 1))
+            return (out["name"] != "" && out["val"] ~ /^[0-9]+$/)
+        }
+        NR == FNR {
+            delete kv
+            if (parse_line($0, kv)) {
+                before[kv["name"]] = kv["val"] + 0
+                order[++n] = kv["name"]
+            }
+            next
+        }
+        {
+            delete kv
+            if (parse_line($0, kv)) {
+                after[kv["name"]] = kv["val"] + 0
+            }
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                k = order[i]
+                vb = before[k]
+                va = (k in after) ? after[k] : vb
+                d = va - vb
+                if (d > 0) {
+                    printf "%s\t%d\t%d\t%d\n", k, vb, va, d
+                }
+            }
+        }
+    ' <(printf '%s\n' "$ERRORS_BEFORE") <(printf '%s\n' "$ERRORS_AFTER"))
 
-    while IFS= read -r line; do
-        [[ -z "$line" ]] && continue
-
-        local name value_before value_after
-        name=$(echo "$line" | awk -F: '{print $1}' | xargs)
-        value_before=$(echo "$line" | awk -F: '{print $2}' | xargs)
-
-        value_after=$(echo "$ERRORS_AFTER" | grep "^ *${name}:" | awk -F: '{print $2}' | xargs)
-        [[ -z "$value_after" ]] && value_after="$value_before"
-
-        local delta=$((value_after - value_before))
-
-        if [[ $delta -gt 0 ]]; then
-            printf "  ${YELLOW}%-40s: %s -> %s (Δ +%d)${NC}\n" "$name" "$value_before" "$value_after" "$delta" | tee -a "${LOG_FILE}"
-            has_new_errors=true
-            log_json "interface_error_delta" "interface" "$iface" "counter" "$name" "before" "$value_before" "after" "$value_after" "delta" "$delta"
-        fi
-    done <<< "$ERRORS_BEFORE"
+    while IFS=$'\t' read -r name value_before value_after delta; do
+        [[ -z "$name" ]] && continue
+        printf "  ${YELLOW}%-40s: %s -> %s (Δ +%d)${NC}\n" "$name" "$value_before" "$value_after" "$delta" | tee -a "${LOG_FILE}"
+        has_new_errors=true
+        log_json "interface_error_delta" "interface" "$iface" "counter" "$name" "before" "$value_before" "after" "$value_after" "delta" "$delta"
+    done <<< "$delta_lines"
 
     if [[ "$has_new_errors" == false ]]; then
         log PASS "  No new errors during test"
@@ -454,7 +496,7 @@ run_connectivity() {
 
     # TCP connectivity to iperf3 port
     log INFO "Testing TCP connectivity to ${target}:${PORT}..."
-    if timeout 5 bash -c "echo >/dev/tcp/${target}/${PORT}" 2>/dev/null; then
+    if timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2" && exec 3>&-' _ "$target" "$PORT" 2>/dev/null; then
         log PASS "TCP port ${PORT} is reachable"
         log_json "tcp_connectivity" "target" "$target" "port" "$PORT" "status" "success"
     else
@@ -524,10 +566,17 @@ run_latency() {
     local loss_line
     loss_line=$(echo "$ping_output" | grep "packet loss")
     local loss_pct
-    loss_pct=$(echo "$loss_line" | grep -oP '\d+(?=% packet loss)')
+    loss_pct=$(echo "$loss_line" | awk '{
+        if (match($0, /[0-9]+(\.[0-9]+)?% packet loss/)) {
+            s = substr($0, RSTART, RLENGTH)
+            sub(/% packet loss$/, "", s)
+            print s
+            exit
+        }
+    }')
 
     if [[ -n "$loss_pct" ]]; then
-        if [[ "$loss_pct" == "0" ]]; then
+        if awk -v p="$loss_pct" 'BEGIN { exit !(p + 0 == 0) }'; then
             log PASS "Packet loss: 0%"
         else
             log WARN "Packet loss: ${loss_pct}%"
@@ -670,13 +719,19 @@ run_bandwidth() {
 
     if [[ $? -eq 0 ]]; then
         local send_bps recv_bps
-        send_bps=$(echo "$result" | jq -r '.end.sum_sent.bits_per_second // 0' 2>/dev/null)
-        recv_bps=$(echo "$result" | jq -r '.end.sum_received.bits_per_second // 0' 2>/dev/null)
+        send_bps=$(echo "$result" | jq -er '
+            .end.sum_sent.bits_per_second
+            | select(type == "number" and . > 0 and isfinite)' 2>/dev/null || echo "0")
+        recv_bps=$(echo "$result" | jq -er '
+            (.end.sum_received_bidir_reverse.bits_per_second
+             // .end.sum_sent_bidir_reverse.bits_per_second
+             // .end.sum_received.bits_per_second)
+            | select(type == "number" and . >= 0 and isfinite)' 2>/dev/null || echo "0")
 
-        if [[ -n "$send_bps" && "$send_bps" != "0" ]]; then
+        if awk -v s="$send_bps" 'BEGIN { exit !(s + 0 > 0) }'; then
             local send_gbps recv_gbps
-            send_gbps=$(echo "scale=2; $send_bps / 1000000000" | bc)
-            recv_gbps=$(echo "scale=2; $recv_bps / 1000000000" | bc)
+            send_gbps=$(awk -v bps="$send_bps" 'BEGIN {printf "%.2f", bps / 1000000000}')
+            recv_gbps=$(awk -v bps="$recv_bps" 'BEGIN {printf "%.2f", bps / 1000000000}')
             log PASS "Bidirectional: Send ${send_gbps} Gbps, Recv ${recv_gbps} Gbps"
             log_json "bandwidth_bidir" "target" "$target" "send_gbps" "$send_gbps" "recv_gbps" "$recv_gbps" "duration_s" "$duration"
         fi
@@ -709,16 +764,38 @@ run_stress() {
         # Show interval data
         echo "" | tee -a "${LOG_FILE}"
         echo "Interval throughput:" | tee -a "${LOG_FILE}"
-        echo "$result" | grep -E '^\[.*\].*sec.*Gbits/sec' | while read -r line; do
+        echo "$result" | grep -E '^\[.*\].*sec.*[GMK]?bits/sec' | while read -r line; do
             echo "  $line" | tee -a "${LOG_FILE}"
         done
 
-        # Final summary
-        local final_bps
-        final_bps=$(echo "$result" | grep -E 'sender$' | tail -1 | awk '{print $(NF-2)}')
-        [[ -n "$final_bps" ]] && log INFO "Final throughput: ${final_bps} Gbits/sec"
+        # Final summary (handles optional Retr column and G/M/K/bits/sec units)
+        local final_gbps final_display
+        final_display=$(echo "$result" | awk '
+            /sender[[:space:]]*$/ {
+                for (i = 2; i <= NF; i++) {
+                    if ($i ~ /^[GMK]?bits\/sec$/ && $(i-1) ~ /^[0-9]+(\.[0-9]+)?$/) {
+                        rate = $(i-1) " " $i
+                    }
+                }
+            }
+            END { if (rate != "") print rate }
+        ')
+        final_gbps=$(echo "$final_display" | awk '
+            NF == 2 {
+                v = $1 + 0
+                if ($2 == "Gbits/sec") printf "%.2f", v
+                else if ($2 == "Mbits/sec") printf "%.2f", v / 1000
+                else if ($2 == "Kbits/sec") printf "%.4f", v / 1000000
+                else printf "%.6f", v / 1000000000
+            }
+        ')
+        [[ -n "$final_display" ]] && log INFO "Final throughput: ${final_display}"
 
-        log_json "stress_test" "target" "$target" "duration_s" "$duration" "status" "completed"
+        if [[ -n "$final_gbps" ]]; then
+            log_json "stress_test" "target" "$target" "duration_s" "$duration" "gbps" "$final_gbps" "status" "completed"
+        else
+            log_json "stress_test" "target" "$target" "duration_s" "$duration" "status" "completed"
+        fi
     else
         log FAIL "Stress test failed"
         log_json "stress_test" "target" "$target" "duration_s" "$duration" "status" "failed"
@@ -743,8 +820,15 @@ run_server() {
 
     echo "" | tee -a "${LOG_FILE}"
 
-    # Run iperf3 server (foreground)
-    iperf3 -s -p "$PORT" 2>&1 | tee -a "${LOG_FILE}"
+    # Run iperf3 server (foreground) with signal cleanup
+    local server_pid=""
+    trap '[[ -n "${server_pid:-}" ]] && kill "$server_pid" 2>/dev/null || true; exit 0' INT TERM
+    iperf3 -s -p "$PORT" > >(tee -a "${LOG_FILE}") 2>&1 &
+    server_pid=$!
+    wait "$server_pid"
+    local rc=$?
+    trap - INT TERM
+    return "$rc"
 }
 
 #-------------------------------------------------------------------------------
@@ -821,11 +905,20 @@ run_local_only() {
         stats=$(ethtool -S "$INTERFACE" 2>/dev/null | grep -iE 'error|drop|crc|collision|overrun|carrier|fifo' || true)
 
         if [[ -n "$stats" ]]; then
-            echo "$stats" | while read -r line; do
-                local name value
-                name=$(echo "$line" | awk -F: '{print $1}' | xargs)
-                value=$(echo "$line" | awk -F: '{print $2}' | xargs)
-
+            awk '
+                function trim(s) {
+                    sub(/^[[:space:]]+/, "", s)
+                    sub(/[[:space:]]+$/, "", s)
+                    return s
+                }
+                {
+                    pos = match($0, /:[^:]*$/)
+                    if (!pos) next
+                    name = trim(substr($0, 1, pos - 1))
+                    val  = trim(substr($0, pos + 1))
+                    if (name != "" && val ~ /^[0-9]+$/) printf "%s\t%s\n", name, val
+                }
+            ' <<< "$stats" | while IFS=$'\t' read -r name value; do
                 if [[ "$value" -gt 0 ]]; then
                     printf "  ${YELLOW}%-40s: %s${NC}\n" "$name" "$value" | tee -a "${LOG_FILE}"
                 else
@@ -897,12 +990,12 @@ main() {
                 shift
                 ;;
             --client)
-                MODE="client"
-                TARGET="$2"
-                if [[ -z "$TARGET" ]]; then
-                    echo "Error: --client requires a target host"
+                if [[ $# -lt 2 || -z "$2" ]]; then
+                    echo "Error: --client requires a target host" >&2
                     exit 1
                 fi
+                MODE="client"
+                TARGET="$2"
                 shift 2
                 ;;
             --local-only)
@@ -910,10 +1003,18 @@ main() {
                 shift
                 ;;
             --port)
+                if [[ $# -lt 2 || -z "$2" ]]; then
+                    echo "Error: --port requires a port number" >&2
+                    exit 1
+                fi
                 PORT="$2"
                 shift 2
                 ;;
             --duration)
+                if [[ $# -lt 2 || -z "$2" ]]; then
+                    echo "Error: --duration requires a positive integer" >&2
+                    exit 1
+                fi
                 DURATION="$2"
                 shift 2
                 ;;
@@ -932,6 +1033,16 @@ main() {
                 ;;
         esac
     done
+
+    # Validate port and duration
+    if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [[ "$PORT" -lt 1 || "$PORT" -gt 65535 ]]; then
+        echo "Error: --port must be an integer between 1 and 65535" >&2
+        exit 1
+    fi
+    if ! [[ "$DURATION" =~ ^[0-9]+$ ]] || [[ "$DURATION" -lt 1 ]]; then
+        echo "Error: --duration must be a positive integer" >&2
+        exit 1
+    fi
 
     # Validate mode
     if [[ -z "$MODE" ]]; then

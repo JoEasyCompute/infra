@@ -2,9 +2,7 @@
 
 set -euo pipefail
 
-if [[ "${EUID}" -ne 0 ]]; then
-    exec sudo -E "$0" "$@"
-fi
+ORIGINAL_ARGS=("$@")
 
 RED='\033[0;31m'; YELLOW='\033[1;33m'; GREEN='\033[0;32m'
 CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
@@ -54,16 +52,23 @@ done
 
 [[ -n "${ACTION}" ]] || error "Specify --enable, --disable, or --status"
 
+if [[ "${ACTION}" != "status" && "${EUID:-$(id -u)}" -ne 0 ]]; then
+    exec sudo -E "$0" "${ORIGINAL_ARGS[@]}"
+fi
+
 if [[ -z "${TARGET_USER}" ]]; then
     TARGET_USER="${SUDO_USER:-}"
     if [[ -z "${TARGET_USER}" || "${TARGET_USER}" == "root" ]]; then
         TARGET_USER="$(logname 2>/dev/null || true)"
+        [[ "${TARGET_USER}" == "root" ]] && TARGET_USER=""
     fi
 fi
 
-[[ -n "${TARGET_USER}" ]] || error "Unable to determine target user. Re-run with --user <name>."
-[[ "${TARGET_USER}" != "root" ]] || error "Console autologin for root is not supported."
-getent passwd "${TARGET_USER}" >/dev/null || error "User not found: ${TARGET_USER}"
+if [[ "${ACTION}" == "enable" ]]; then
+    [[ -n "${TARGET_USER}" ]] || error "Unable to determine target user. Re-run with --user <name>."
+    [[ "${TARGET_USER}" != "root" ]] || error "Console autologin for root is not supported."
+    getent passwd "${TARGET_USER}" >/dev/null || error "User not found: ${TARGET_USER}"
+fi
 
 TTY_OVERRIDE_DIR="/etc/systemd/system/getty@tty1.service.d"
 TTY_OVERRIDE_CONF="${TTY_OVERRIDE_DIR}/override.conf"
@@ -136,7 +141,9 @@ disable_console() {
 }
 
 section "Console Autologin"
-info "Target user: ${TARGET_USER}"
+if [[ -n "${TARGET_USER}" ]]; then
+    info "Target user: ${TARGET_USER}"
+fi
 
 case "${ACTION}" in
     status)

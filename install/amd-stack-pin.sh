@@ -73,6 +73,17 @@ detect_ubuntu() {
             ;;
     esac
     UBUNTU_VERSION_ID="${VERSION_ID}"
+
+    local rocm_list="/etc/apt/sources.list.d/rocm.list"
+    if [[ -f "${rocm_list}" ]]; then
+        if grep -Eq 'https?://stable\.repo\.amd\.com/' "${rocm_list}"; then
+            PIN_RELEASE="stable.repo.amd.com"
+        elif grep -Eq 'https?://repo\.amd\.com/' "${rocm_list}"; then
+            PIN_RELEASE="repo.amd.com"
+        elif grep -Eq 'https?://repo\.radeon\.com/' "${rocm_list}"; then
+            PIN_RELEASE="repo.radeon.com"
+        fi
+    fi
 }
 
 expected_pin() {

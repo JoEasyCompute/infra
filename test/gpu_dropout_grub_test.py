@@ -123,6 +123,80 @@ class TrialEntryTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "already has"):
                     grub.arm(path)
 
+    def test_accepts_quoted_grub_default_and_trailing_comment(self):
+        for line in ('GRUB_DEFAULT="0"\n', "GRUB_DEFAULT='0'\n", 'GRUB_DEFAULT="0" # default\n'):
+            with TemporaryDirectory() as directory:
+                path = Path(directory)
+                (path / "grub.cfg").write_text(CONFIG)
+                (path / "grubenv").touch()
+                env = {}
+                read_text = Path.read_text
+
+                def read(file, *args, _line=line, **kwargs):
+                    if file == Path("/etc/default/grub"):
+                        return _line
+                    return read_text(file, *args, **kwargs)
+
+                def command(*args):
+                    if args[0] == "grub-probe":
+                        return "ext2" if "--target=fs" in args else ""
+                    if args[0] == "grub-editenv" and args[2] == "set":
+                        env["next_entry"] = args[3].split("=", 1)[1]
+                    return ""
+
+                with patch.object(grub, "GRUB", path), patch.object(grub, "run", command), \
+                        patch.object(grub, "pending", lambda: env.copy()), patch.object(Path, "read_text", read):
+                    self.assertIn("staged", grub.arm(path))
+                    self.assertEqual(env.get("next_entry"), grub.ENTRY)
+
+    def test_cancel_unsets_next_entry_when_custom_cfg_missing(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "grubenv").touch()
+            env = {"next_entry": grub.ENTRY}
+
+            def command(*args):
+                if args[0] == "grub-editenv" and args[2] == "unset":
+                    env.pop("next_entry", None)
+                return ""
+
+            with patch.object(grub, "GRUB", path), patch.object(grub, "run", command), \
+                    patch.object(grub, "pending", lambda: env.copy()):
+                self.assertIn("removed", grub.cancel(path))
+                self.assertEqual(env, {})
+
+    def test_arm_rollback_unlinks_custom_cfg_when_grub_editenv_fails(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "grub.cfg").write_text(CONFIG)
+            (path / "grubenv").touch()
+            read_text = Path.read_text
+            pending_calls = {"count": 0}
+
+            def read(file, *args, **kwargs):
+                if file == Path("/etc/default/grub"):
+                    return "GRUB_DEFAULT=0\n"
+                return read_text(file, *args, **kwargs)
+
+            def flaky_pending():
+                pending_calls["count"] += 1
+                if pending_calls["count"] >= 3:
+                    raise RuntimeError("grub-editenv failed during rollback")
+                return {}
+
+            def command(*args):
+                if args[0] == "grub-probe":
+                    return "ext2" if "--target=fs" in args else ""
+                if args[0] == "grub-editenv" and args[2] == "set":
+                    raise RuntimeError("grub-editenv set failed")
+                return ""
+
+            with patch.object(grub, "GRUB", path), patch.object(grub, "run", command), \
+                    patch.object(grub, "pending", flaky_pending), patch.object(Path, "read_text", read):
+                with self.assertRaisesRegex(RuntimeError, "grub-editenv set failed"):
+                    grub.arm(path)
+                self.assertFalse((path / "custom.cfg").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,10 +11,18 @@ DEBUG=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --csv)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "Error: --csv requires an output file argument." >&2
+                exit 1
+            fi
             csv_file="$2"
             shift 2
             ;;
         --json)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "Error: --json requires an output file argument." >&2
+                exit 1
+            fi
             json_file="$2"
             shift 2
             ;;
@@ -92,9 +100,13 @@ while IFS= read -r line; do
     elif [[ $line =~ Bus\ Address:\ (.+) ]]; then
         pci_addr="${BASH_REMATCH[1]}"
         pci_addr=$(echo "$pci_addr" | tr '[:upper:]' '[:lower:]')
-        # Normalize SMBIOS bus addresses such as ffff:20:1f.7 to 0000:20:1f.7.
-        if [[ "$pci_addr" =~ ^[0-9a-f]{4}:([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])$ ]]; then
+        # Normalize SMBIOS placeholder domain ffff: to 0000:, preserving non-zero domains.
+        if [[ "$pci_addr" =~ ^0000([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])$ ]]; then
+            pci_addr="${BASH_REMATCH[1]}"
+        elif [[ "$pci_addr" =~ ^ffff:([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])$ ]]; then
             pci_addr="0000:${BASH_REMATCH[1]}"
+        elif [[ "$pci_addr" =~ ^[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
+            pci_addr="0000:$pci_addr"
         fi
         # Store the full canonical BDF so upstream bridge lookups can match it.
         pci_trimmed="$pci_addr"
@@ -104,7 +116,9 @@ done < <(dmidecode -t slot)
 
 normalize_pci_addr() {
     local addr="${1,,}"
-    if [[ "$addr" =~ ^[0-9a-f]{8}:([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])$ ]]; then
+    if [[ "$addr" =~ ^0000([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])$ ]]; then
+        echo "${BASH_REMATCH[1]}"
+    elif [[ "$addr" =~ ^ffff:([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])$ ]]; then
         echo "0000:${BASH_REMATCH[1]}"
     elif [[ "$addr" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
         echo "$addr"
@@ -136,13 +150,16 @@ build_smbios_slotmap() {
                     }
                 }
                 gsub(/[[:space:]]/, "", bus)
+                bus = tolower(bus)
                 if (bus != "" && slot != "") {
-                    if (bus ~ /^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/) {
-                        sub(/^[0-9a-f]{4}:/, "0000:", bus)
-                    } else if (bus !~ /^0000:/) {
+                    if (bus ~ /^0000[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/) {
+                        sub(/^0000/, "", bus)
+                    } else if (bus ~ /^ffff:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/) {
+                        sub(/^ffff:/, "0000:", bus)
+                    } else if (bus ~ /^[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/) {
                         bus="0000:" bus
                     }
-                    printf "%s\t%s\n", tolower(bus), slot
+                    printf "%s\t%s\n", bus, slot
                 }
             }'
     )
@@ -223,16 +240,17 @@ format_slim_pair_label() {
 }
 
 get_slim_pair_for_root() {
-    local bdf="$1" root_seg
-    root_seg="${bdf#????:}"
+    local bdf="$1" dom root_seg
+    dom="${bdf%%:*}"
+    root_seg="${bdf#*:}"
     root_seg="${root_seg%%:*}"
     local pair_labels=()
     while IFS= read -r group; do
         [[ -n "$group" ]] || continue
         pair_labels+=("$(format_slim_pair_label "$group")")
     done < <(
-        awk -F'|' -v root="$root_seg" '
-        $1 ~ "^0000:" root ":" && $2 ~ /^SLIM/ {
+        awk -F'|' -v dom="$dom" -v root="$root_seg" '
+        $1 ~ "^" dom ":" root ":" && $2 ~ /^SLIM/ {
             group=$2
             sub(/-[^-]+$/, "", group)
             print group
@@ -307,9 +325,13 @@ BEGIN {
         split($0, a, "|")
         left = trim(a[2])
         right = trim(a[3])
-        if (match(left, /^([0-9]+)[[:space:]]+(.+)[[:space:]]+(On|Off)$/, m)) {
-            idx = m[1]
-            name = trim(m[2])
+        if (left ~ /^[0-9]+[[:space:]]+.+[[:space:]]+(On|Off)$/) {
+            idx = left
+            sub(/[[:space:]].*$/, "", idx)
+            name = left
+            sub(/^[0-9]+[[:space:]]+/, "", name)
+            sub(/[[:space:]]+(On|Off)$/, "", name)
+            name = trim(name)
         } else {
             next
         }
@@ -328,11 +350,22 @@ BEGIN {
         temp = "N/A"
         power_draw = "N/A"
         power_limit = "N/A"
-        if (match(metrics, /^([0-9]+)%[[:space:]]+([0-9]+)C.*([0-9.]+)W[[:space:]]*\/[[:space:]]*([0-9.]+)W/, m)) {
-            fan = m[1]
-            temp = m[2]
-            power_draw = m[3]
-            power_limit = m[4]
+        if (match(metrics, /^[0-9]+%/)) {
+            fan = substr(metrics, RSTART, RLENGTH - 1)
+        } else if (metrics ~ /^N\/A([[:space:]]|$)/) {
+            fan = "N/A"
+        }
+        if (match(metrics, /[[:space:]]+[0-9]+C([[:space:]]|$)/)) {
+            temp = trim(substr(metrics, RSTART, RLENGTH))
+            sub(/C$/, "", temp)
+        }
+        if (match(metrics, /[[:space:]]+[0-9]+(\.[0-9]+)?W[[:space:]]*\/[[:space:]]*[0-9]+(\.[0-9]+)?W/)) {
+            pwr = trim(substr(metrics, RSTART, RLENGTH))
+            split(pwr, pw, /[[:space:]]*\/[[:space:]]*/)
+            power_draw = pw[1]
+            sub(/W$/, "", power_draw)
+            power_limit = pw[2]
+            sub(/W$/, "", power_limit)
         }
         print pending_idx "|" pending_pci "|" pending_name "|" fan "|" temp "|" power_draw "|" power_limit
         pending = 0
@@ -345,7 +378,7 @@ BEGIN {
 declare -A bus_lost_by_pci
 while IFS= read -r err_line; do
     if [[ $err_line =~ Unable\ to\ determine\ the\ device\ handle\ for\ GPU[0-9]+:\ ([0-9A-Fa-f:.]+):\ Unknown\ Error ]]; then
-        bus_lost_by_pci["${BASH_REMATCH[1],,}"]=1
+        bus_lost_by_pci["$(normalize_pci_addr "${BASH_REMATCH[1]}")"]=1
     fi
 done < "$smi_err_file"
 
@@ -433,7 +466,7 @@ while IFS='|' read -r gpu_idx pci gpu_name fan temp power_draw power_limit; do
         bus_lost=1
     fi
 
-    if [[ -n "${bus_lost_by_pci[$pci_lower]:-}" ]]; then
+    if [[ -n "${bus_lost_by_pci[$pci_norm]:-}" ]]; then
         bus_lost=1
     fi
 
@@ -507,16 +540,25 @@ while IFS='|' read -r gpu_idx slot pci name serial gc gm wc wm ls lw temp pd pl 
     fi
 done < "$lines_file"
 
-for pci_lower in "${!bus_lost_by_pci[@]}"; do
-    slot_name="(Unknown)"
-    pci_key="${pci_lower#00000000:}"
-    pci_key="${pci_key#0000:}"
-    match=$(grep "^${pci_key}|" "$slot_file" 2>/dev/null || true)
-    if [[ -n "$match" ]]; then
-        slot_name=$(echo "$match" | cut -d'|' -f2)
+for pci_lost in "${!bus_lost_by_pci[@]}"; do
+    pci_norm=$(normalize_pci_addr "$pci_lost")
+    pci_trimmed=$(echo "$pci_norm" | cut -d':' -f2-)
+    slot_name=""
+    if [[ ${#SLOT_BY_UPSTREAM[@]} -gt 0 ]]; then
+        slot_name=$(nearest_slot_for_bdf "$pci_norm")
     fi
-    model=$(get_pci_model "$pci_lower")
-    printf "PCI %s in slot %s (%s): BusLost (nvidia-smi reported device handle error)\n" "$pci_lower" "$slot_name" "$model" >> "$remark_file"
+    if [[ -z "$slot_name" ]]; then
+        match=$(awk -F'|' -v key="$pci_norm" '$1 == key { print $2; exit }' "$slot_file")
+        if [[ -z "$match" ]]; then
+            match=$(awk -F'|' -v key="$pci_trimmed" '$1 == key { print $2; exit }' "$slot_file")
+        fi
+        if [[ -n "$match" ]]; then
+            slot_name="$match"
+        fi
+    fi
+    [[ -z "$slot_name" ]] && slot_name="(Unknown)"
+    model=$(get_pci_model "$pci_norm")
+    printf "PCI %s in slot %s (%s): BusLost (nvidia-smi reported device handle error)\n" "$pci_norm" "$slot_name" "$model" >> "$remark_file"
 done
 
 if [[ -s "$remark_file" ]]; then

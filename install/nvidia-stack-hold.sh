@@ -56,7 +56,7 @@ fi
 
 list_installed_packages() {
     dpkg -l 2>/dev/null \
-        | awk '$1 == "ii" { print $2 }' \
+        | awk '$1 ~ /^[ih]i$/ { print $2 }' \
         | grep -E "${GPU_STACK_HOLD_REGEX}" \
         | grep -Ev "${GPU_STACK_HOLD_EXCLUDE_REGEX}" \
         | sort -u \

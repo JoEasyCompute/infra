@@ -67,17 +67,17 @@ while [[ $# -gt 0 ]]; do
             ;;
         --power-limit)
             require_numeric_arg "$1" "${2:-}"
-            POWER_LIMIT_W="$2"
+            POWER_LIMIT_W="$((10#$2))"
             shift 2
             ;;
         --gpu-clock)
             require_numeric_arg "$1" "${2:-}"
-            GPU_CLOCK_MHZ="$2"
+            GPU_CLOCK_MHZ="$((10#$2))"
             shift 2
             ;;
         --memory-clock)
             require_numeric_arg "$1" "${2:-}"
-            MEMORY_CLOCK_MHZ="$2"
+            MEMORY_CLOCK_MHZ="$((10#$2))"
             shift 2
             ;;
         --force)
@@ -110,8 +110,18 @@ if ! command -v "$NVIDIA_SMI" &>/dev/null; then
     exit 1
 fi
 
-mapfile -t GPU_ROWS < <("$NVIDIA_SMI" --query-gpu=index,name,power.min_limit,power.max_limit \
-    --format=csv,noheader,nounits 2>/dev/null | tr -d '\r')
+if ! GPU_ROWS_RAW=$("$NVIDIA_SMI" --query-gpu=index,name,power.min_limit,power.max_limit \
+    --format=csv,noheader,nounits 2>&1); then
+    error "Failed to query NVIDIA GPUs with ${NVIDIA_SMI}: ${GPU_ROWS_RAW}"
+    exit 1
+fi
+
+GPU_ROWS=()
+while IFS= read -r row; do
+    row="${row//$'\r'/}"
+    [[ -n "${row//[[:space:]]/}" ]] && GPU_ROWS+=("$row")
+done <<< "$GPU_ROWS_RAW"
+
 if [[ "${#GPU_ROWS[@]}" -eq 0 ]]; then
     error "No NVIDIA GPUs detected."
     exit 1
@@ -125,16 +135,17 @@ ALL_GPUS=()
 for row in "${GPU_ROWS[@]}"; do
     IFS=',' read -r idx name min_power max_power <<< "$row"
     idx="${idx// /}"
+    if [[ ! "$idx" =~ ^[0-9]+$ ]]; then
+        error "Unexpected non-numeric GPU index from nvidia-smi: '${idx}'"
+        exit 1
+    fi
+    idx="$((10#$idx))"
     name="${name#"${name%%[![:space:]]*}"}"
     name="${name%"${name##*[![:space:]]}"}"
     min_power="${min_power// /}"
     max_power="${max_power// /}"
     min_power="${min_power%.*}"
     max_power="${max_power%.*}"
-    if ! [[ "$min_power" =~ ^[0-9]+$ && "$max_power" =~ ^[0-9]+$ ]]; then
-        error "GPU ${idx}: could not read numeric power range from nvidia-smi."
-        exit 1
-    fi
 
     ALL_GPUS+=("$idx")
     GPU_NAMES["$idx"]="$name"
@@ -149,12 +160,14 @@ done
 
 TARGET_GPUS=()
 if [[ -n "$GPU_FILTER" ]]; then
-    IFS=',' read -r -a TARGET_GPUS <<< "$GPU_FILTER"
-    for idx in "${TARGET_GPUS[@]}"; do
+    IFS=',' read -r -a RAW_TARGET_GPUS <<< "$GPU_FILTER"
+    for idx in "${RAW_TARGET_GPUS[@]}"; do
+        idx="$((10#$idx))"
         if [[ -z "${GPU_EXISTS[$idx]:-}" ]]; then
             error "--gpu references GPU ${idx}, but detected GPU indices are: ${ALL_GPUS[*]}"
             exit 1
         fi
+        TARGET_GPUS+=("$idx")
     done
 else
     TARGET_GPUS=("${ALL_GPUS[@]}")
@@ -166,7 +179,12 @@ for idx in "${TARGET_GPUS[@]}"; do
         exit 1
     fi
 
-    if (( POWER_LIMIT_W < ${GPU_MIN_POWER[$idx]} || POWER_LIMIT_W > ${GPU_MAX_POWER[$idx]} )); then
+    if ! [[ "${GPU_MIN_POWER[$idx]}" =~ ^[0-9]+$ && "${GPU_MAX_POWER[$idx]}" =~ ^[0-9]+$ ]]; then
+        error "GPU ${idx}: could not read numeric power range from nvidia-smi (min='${GPU_MIN_POWER[$idx]}', max='${GPU_MAX_POWER[$idx]}')."
+        exit 1
+    fi
+
+    if (( 10#$POWER_LIMIT_W < 10#${GPU_MIN_POWER[$idx]} || 10#$POWER_LIMIT_W > 10#${GPU_MAX_POWER[$idx]} )); then
         error "GPU ${idx}: ${POWER_LIMIT_W}W is outside allowed range ${GPU_MIN_POWER[$idx]}W-${GPU_MAX_POWER[$idx]}W."
         exit 1
     fi
@@ -207,11 +225,16 @@ run_optional() {
 info "Applying Pearl RTX 5090 profile to GPU index(es): ${TARGET_GPUS[*]}"
 info "Profile: power=${POWER_LIMIT_W}W, graphics=${GPU_CLOCK_MHZ}MHz, memory=${MEMORY_CLOCK_MHZ}MHz"
 
-run_required "Enabling persistence mode" -pm 1
+if [[ -z "$GPU_FILTER" ]]; then
+    run_required "Enabling persistence mode" -pm 1
+fi
 
 optional_failed=false
 for idx in "${TARGET_GPUS[@]}"; do
     info "Configuring GPU ${idx}: ${GPU_NAMES[$idx]}"
+    if [[ -n "$GPU_FILTER" ]]; then
+        run_required "GPU ${idx}: enabling persistence mode" -i "$idx" -pm 1
+    fi
     run_required "GPU ${idx}: setting power limit to ${POWER_LIMIT_W}W" -i "$idx" -pl "$POWER_LIMIT_W"
 
     if ! run_optional "GPU ${idx}: locking graphics clock to ${GPU_CLOCK_MHZ}MHz" \

@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 for fn in apt_get_noninteractive legacy_nvidia_package_removals prepare_nvidia_driver_transition select_driver_version install_nvidia_stack; do
     eval "$(awk -v name="$fn" '$0 == name "() {" {copy=1} copy {print} copy && /^}$/ {exit}' "${ROOT_DIR}/install/base-install.sh")"
 done
-info() { :; }; section() { :; }; success() { :; }
+info() { :; }; section() { :; }; success() { :; }; warn() { :; }
 error() { echo "$*" >&2; exit 1; }
 check_nvidia_reboot() { :; }
 KEYRING_CALLED=false
@@ -37,10 +37,17 @@ sudo() {
         echo 'FAIL: 595 dependencies resolved before branch pin was installed' >&2
         return 1
     fi
-    if [[ "$*" == *'apt-get install -V -y nvidia-driver-pinning-'* ]]; then
+    if [[ "$*" == *"apt-get install -V -y nvidia-driver-pinning-${DRIVER_VERSION}"* ]]; then
         PIN_INSTALLED=true
     fi
 }
+SKIP_GPU_STACK=true
+DRIVER_VERSION=bogus
+GPU_STACK_INSTALLED_EARLY=false
+KEYRING_CALLED=false
+prepare_nvidia_driver_transition >/dev/null
+[[ $KEYRING_CALLED == false && $GPU_STACK_INSTALLED_EARLY == false ]] || { echo 'FAIL: --no-gpu-stack triggered driver transition'; exit 1; }
+SKIP_GPU_STACK=false
 DRIVER_VERSION=615
 GPU_STACK_INSTALLED_EARLY=false
 KEYRING_CALLED=false
@@ -65,6 +72,7 @@ for package in cudnn9-cuda-13-4 libcudnn9-static-cuda-13 libcudnn9-dev-cuda-13 l
     [[ $output == *"${package}=9.27.0.42-1"* ]] || { echo "FAIL: matching cuDNN version missing for $package"; exit 1; }
 done
 DRIVER_VERSION=595
+PIN_INSTALLED=false
 output=$(install_nvidia_stack)
 [[ $output == *'libnvidia-compute=595.91.07-1ubuntu1'* && $output != *'=615.'* ]]
 DRIVER_VERSION=580

@@ -5,7 +5,7 @@ ROOT_DIR=$(cd "$(dirname "$0")/.." && pwd)
 TEST_TMP=$(mktemp -d)
 trap 'rm -rf "$TEST_TMP"' EXIT
 for installer in base-install.sh amd-base-install.sh; do
-    for scenario in success invalid match reload; do
+    for scenario in success socket_inactive root_skip invalid match reload; do
         (
             case_dir="$TEST_TMP/$installer-$scenario"
             mkdir -p "$case_dir/home" "$case_dir/etc"
@@ -21,7 +21,11 @@ for installer in base-install.sh amd-base-install.sh; do
             error() { echo "$*" >&2; exit 1; }
             getent() { printf 'ezc:x:1000:1000::%s:/bin/bash\n' "$case_dir/home"; }
             id() { echo staff; }
-            SUDO_USER=ezc SSH_CONNECTION='192.0.2.10 1234 192.0.2.20 22'
+            if [[ "$scenario" == root_skip ]]; then
+                SUDO_USER='' USER='root' SSH_CONNECTION=''
+            else
+                SUDO_USER=ezc SSH_CONNECTION='192.0.2.10 1234 192.0.2.20 22'
+            fi
             sudo() {
                 if [[ "$1" == "$case_dir/sshd" ]]; then
                     shift
@@ -32,8 +36,12 @@ for installer in base-install.sh amd-base-install.sh; do
                         if [[ "$scenario" == match ]]; then echo 'passwordauthentication yes'; else echo 'passwordauthentication no'; fi
                     fi
                 elif [[ "$1" == systemctl ]]; then
-                    echo reload >> "$case_dir/reloads"
-                    [[ "$scenario" != reload ]]
+                    if [[ "${2:-}" == is-active ]]; then
+                        [[ "$scenario" != socket_inactive ]]
+                    else
+                        echo reload >> "$case_dir/reloads"
+                        [[ "$scenario" != reload ]]
+                    fi
                 elif [[ "$1" == -u ]]; then
                     shift 2
                     "$@"
@@ -59,6 +67,14 @@ for installer in base-install.sh amd-base-install.sh; do
                 [[ $(head -2 "$case_dir/etc/sshd_config" | tail -1) == 'PubkeyAuthentication yes' ]]
                 grep -Fxq 'PasswordAuthentication no' "$case_dir/etc/sshd_config"
                 [[ -f "$case_dir/reloads" ]]
+            elif [[ "$scenario" == socket_inactive ]]; then
+                finalize_ssh_access
+                grep -Fxq 'PasswordAuthentication no' "$case_dir/etc/sshd_config"
+                [[ ! -f "$case_dir/reloads" ]]
+            elif [[ "$scenario" == root_skip ]]; then
+                finalize_ssh_access
+                cmp "$case_dir/original" "$case_dir/etc/sshd_config"
+                [[ ! -f "$case_dir/reloads" ]]
             else
                 if (finalize_ssh_access) > /dev/null 2>&1; then
                     echo "FAIL: $installer accepted $scenario" >&2; exit 1

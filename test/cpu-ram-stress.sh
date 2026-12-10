@@ -105,14 +105,14 @@ auto_install_stress_ng() {
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --minutes)     MINUTES="$2"; shift 2 ;;
-        --seconds)     SECONDS_OVERRIDE="$2"; shift 2 ;;
-        --cpu-workers) CPU_WORKERS="$2"; shift 2 ;;
-        --vm-workers)   VM_WORKERS="$2"; shift 2 ;;
-        --reserve-gb)   RESERVE_GB="$2"; shift 2 ;;
-        --log-dir)      LOG_DIR="$2"; shift 2 ;;
-        --no-install)   NO_INSTALL=true; shift ;;
-        -h|--help)      usage ;;
+        --minutes)     [[ $# -ge 2 ]] || die "--minutes requires a value"; MINUTES="$2"; shift 2 ;;
+        --seconds)     [[ $# -ge 2 ]] || die "--seconds requires a value"; SECONDS_OVERRIDE="$2"; shift 2 ;;
+        --cpu-workers) [[ $# -ge 2 ]] || die "--cpu-workers requires a value"; CPU_WORKERS="$2"; shift 2 ;;
+        --vm-workers)  [[ $# -ge 2 ]] || die "--vm-workers requires a value"; VM_WORKERS="$2"; shift 2 ;;
+        --reserve-gb)  [[ $# -ge 2 ]] || die "--reserve-gb requires a value"; RESERVE_GB="$2"; shift 2 ;;
+        --log-dir)     [[ $# -ge 2 ]] || die "--log-dir requires a value"; LOG_DIR="$2"; shift 2 ;;
+        --no-install)  NO_INSTALL=true; shift ;;
+        -h|--help)     usage ;;
         *) die "Unknown option: $1" ;;
     esac
 done
@@ -126,7 +126,16 @@ mkdir -p "$LOG_DIR"
 LOG_FILE="${LOG_DIR}/cpu_ram_stress_$(date +%Y%m%d_%H%M%S).log"
 exec > >(tee -a "$LOG_FILE") 2> >(tee -a "$LOG_FILE" >&2)
 
-trap 'warn "Interrupted"; exit 130' INT TERM
+stress_pid=""
+cleanup_stress() {
+    if [[ -n "${stress_pid:-}" ]] && kill -0 "$stress_pid" 2>/dev/null; then
+        kill -TERM "$stress_pid" 2>/dev/null || true
+        wait "$stress_pid" 2>/dev/null || true
+    fi
+    warn "Interrupted"
+    exit 130
+}
+trap cleanup_stress INT TERM
 
 header "CPU + RAM Stress"
 log "Log file: ${LOG_FILE}"
@@ -180,8 +189,10 @@ stress-ng \
     --vm-method all \
     --vm-keep \
     --timeout "${DURATION_SECS}s" \
-    --metrics-brief \
-    2>&1 | tee -a "$LOG_FILE" || rc=$?
+    --metrics-brief &
+stress_pid=$!
+wait "$stress_pid" || rc=$?
+stress_pid=""
 
 if [[ "$rc" -eq 0 ]]; then
     pass "CPU + RAM stress completed successfully"

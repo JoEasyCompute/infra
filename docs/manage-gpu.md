@@ -9,7 +9,7 @@ Use it when a host needs one or more GPUs hidden from the NVIDIA driver. Each se
 0000:25:00.1
 ```
 
-This matches GPUs that expose the main device on function `.0` and the paired audio/control function on `.1`.
+This matches GPUs that expose the main device on function `.0` and the paired audio/control function on `.1`. Multi-domain PCI addresses (such as `0001:25:00.0`) are preserved as-is; omitting the domain defaults to `0000:`. `--disable` and `--enable` cannot be combined in the same invocation.
 
 ## Interactive Use
 
@@ -68,8 +68,11 @@ install/manage-gpu.sh --list
 The script writes:
 
 ```text
+/etc/initramfs-tools/hooks/vfio-bind-gpus
 /etc/initramfs-tools/scripts/init-top/vfio-bind-gpus
 ```
+
+The `hooks/` entry ensures `vfio`, `vfio_iommu_type1`, and `vfio_pci` are included in the initramfs image so `init-top` can bind the selected PCI functions before the NVIDIA driver loads.
 
 Then it runs:
 
@@ -77,7 +80,7 @@ Then it runs:
 update-initramfs -u
 ```
 
-If all selected GPUs are enabled again, the generated hook is removed and initramfs is updated.
+If all selected GPUs are enabled again, both generated files are removed and initramfs is updated.
 
 ## Reboot Required
 

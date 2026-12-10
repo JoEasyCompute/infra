@@ -8,6 +8,3 @@ ExecStart=/usr/local/sbin/gpu-watchdog.sh
 # We want the script's exit code to propagate; failures are visible in systemctl status.
 StandardOutput=journal
 StandardError=journal
-
-[Install]
-WantedBy=multi-user.target

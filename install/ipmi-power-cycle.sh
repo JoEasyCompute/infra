@@ -101,7 +101,8 @@ done
 
 [[ -n "${IPMI_HOST}" ]] || { usage; fail "--host is required"; }
 [[ "${IPMI_TIMEOUT}" =~ ^[0-9]+$ ]] || fail "--timeout must be a positive integer"
-[[ "${IPMI_TIMEOUT}" -gt 0 ]] || fail "--timeout must be greater than zero"
+(( 10#${IPMI_TIMEOUT} > 0 )) || fail "--timeout must be greater than zero"
+IPMI_TIMEOUT="$((10#${IPMI_TIMEOUT}))"
 
 require_command timeout
 require_command ipmitool

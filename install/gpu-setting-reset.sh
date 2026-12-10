@@ -71,7 +71,20 @@ if ! command -v "$NVIDIA_SMI" &>/dev/null; then
     exit 1
 fi
 
-mapfile -t ALL_GPUS < <("$NVIDIA_SMI" --query-gpu=index --format=csv,noheader,nounits 2>/dev/null | tr -d ' \r')
+if ! GPU_INDEX_RAW=$("$NVIDIA_SMI" --query-gpu=index --format=csv,noheader,nounits 2>&1); then
+    error "Failed to query NVIDIA GPUs with ${NVIDIA_SMI}: ${GPU_INDEX_RAW}"
+    exit 1
+fi
+ALL_GPUS=()
+while IFS= read -r raw_idx; do
+    raw_idx="${raw_idx//[[:space:]]/}"
+    [[ -n "$raw_idx" ]] || continue
+    if [[ ! "$raw_idx" =~ ^[0-9]+$ ]]; then
+        error "Unexpected non-numeric GPU index from nvidia-smi: '${raw_idx}'"
+        exit 1
+    fi
+    ALL_GPUS+=("$((10#$raw_idx))")
+done <<< "$GPU_INDEX_RAW"
 if [[ "${#ALL_GPUS[@]}" -eq 0 ]]; then
     error "No NVIDIA GPUs detected."
     exit 1
@@ -84,12 +97,14 @@ done
 
 TARGET_GPUS=()
 if [[ -n "$GPU_FILTER" ]]; then
-    IFS=',' read -r -a TARGET_GPUS <<< "$GPU_FILTER"
-    for idx in "${TARGET_GPUS[@]}"; do
+    IFS=',' read -r -a RAW_TARGET_GPUS <<< "$GPU_FILTER"
+    for idx in "${RAW_TARGET_GPUS[@]}"; do
+        idx="$((10#$idx))"
         if [[ -z "${GPU_EXISTS[$idx]:-}" ]]; then
             error "--gpu references GPU ${idx}, but detected GPU indices are: ${ALL_GPUS[*]}"
             exit 1
         fi
+        TARGET_GPUS+=("$idx")
     done
 else
     TARGET_GPUS=("${ALL_GPUS[@]}")

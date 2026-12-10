@@ -32,6 +32,7 @@ warn()    { echo -e "${YELLOW}[WARN]${RESET}  $*"; }
 error()   { echo -e "${RED}[ERROR]${RESET} $*" >&2; }
 
 usage() {
+    local rc="${1:-0}"
     cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
@@ -55,7 +56,7 @@ Examples:
   sudo $(basename "$0") --activate --bootstrap
   $(basename "$0") --dry-run --activate
 EOF
-    exit 0
+    exit "$rc"
 }
 
 require_root() {
@@ -146,11 +147,11 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            usage
+            usage 0
             ;;
         *)
             error "Unknown argument: $1"
-            usage
+            usage 1
             ;;
     esac
 done
@@ -194,7 +195,7 @@ if [[ "$ACTIVATE" == true ]]; then
 fi
 
 if [[ "$BOOTSTRAP" == true ]]; then
-    if [[ ! -x "${DEST_SBIN}/setup-esp-redundancy.sh" ]]; then
+    if [[ "$DRY_RUN" == false && ! -x "${DEST_SBIN}/setup-esp-redundancy.sh" ]]; then
         error "Expected ${DEST_SBIN}/setup-esp-redundancy.sh to be installed first"
         exit 1
     fi

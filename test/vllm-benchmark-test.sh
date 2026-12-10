@@ -441,7 +441,7 @@ amd_backend_detected() {
     [[ -e "$AMD_DEVICE_ROOT/kfd" && -d "$AMD_DEVICE_ROOT/dri" ]] || return 1
     rocminfo_output="$(rocminfo 2>/dev/null)" || return 1
     awk '
-        $1 == "Name:" && $2 ~ /^gfx[0-9]+$/ {
+        $1 == "Name:" && $2 ~ /^gfx[0-9a-f]+$/ {
             found = 1
         }
         END {
@@ -561,10 +561,12 @@ validate_arguments() {
 
 validate_effective_topology() {
     if [[ "$PROFILE" == "$MXFP4_PROFILE" ]]; then
-        (( SELECTED_GPU_COUNT >= 8 )) \
-            || die "$MXFP4_PROFILE requires at least 8 selected GPUs"
-        (( TP_SIZE == SELECTED_GPU_COUNT )) \
-            || die "$MXFP4_PROFILE tensor parallel size must equal the selected GPU count"
+        if [[ "$DRY_RUN" != true || "$SELECTED_GPUS" != "all" ]]; then
+            (( SELECTED_GPU_COUNT >= 8 )) \
+                || die "$MXFP4_PROFILE requires at least 8 selected GPUs"
+            (( TP_SIZE == SELECTED_GPU_COUNT )) \
+                || die "$MXFP4_PROFILE tensor parallel size must equal the selected GPU count"
+        fi
     fi
 
     (( TP_SIZE % DECODE_CONTEXT_PARALLEL_SIZE == 0 )) \
@@ -604,7 +606,11 @@ check_mxfp4_gpu_capacity() {
 prepare_dry_run_gpu_selection() {
     if [[ "$GPU_SELECTION" == "all" ]]; then
         SELECTED_GPUS="all"
-        SELECTED_GPU_COUNT=1
+        if [[ "$PROFILE" == "$MXFP4_PROFILE" ]]; then
+            SELECTED_GPU_COUNT=8
+        else
+            SELECTED_GPU_COUNT=1
+        fi
     else
         SELECTED_GPUS="$GPU_SELECTION"
         SELECTED_GPU_COUNT="$(awk -F',' '{print NF}' <<<"$SELECTED_GPUS")"
@@ -619,8 +625,12 @@ prepare_dry_run_gpu_selection() {
         die "--tp-size cannot exceed the number of selected GPUs"
     fi
     if [[ "$BACKEND" == "nvidia" ]]; then
-        # Docker requires literal inner quotes when a device selector has commas.
-        DOCKER_GPU_SPEC="\"device=$SELECTED_GPUS\""
+        if [[ "$SELECTED_GPUS" == "all" ]]; then
+            DOCKER_GPU_SPEC="all"
+        else
+            # Docker requires literal inner quotes when a device selector has commas.
+            DOCKER_GPU_SPEC="\"device=$SELECTED_GPUS\""
+        fi
     fi
 }
 
@@ -656,7 +666,7 @@ prepare_amd_gpu_inventory() {
 
     amd_agents="$(
         rocminfo 2>/dev/null \
-            | awk '$1 == "Name:" && $2 ~ /^gfx[0-9]+$/ {print $2}'
+            | awk '$1 == "Name:" && $2 ~ /^gfx[0-9a-f]+$/ {print $2}'
     )"
     gpu_count="$(awk 'NF {count++} END {print count + 0}' <<<"$amd_agents")"
     (( gpu_count > 0 )) \
@@ -693,7 +703,7 @@ finalize_gpu_selection() {
     local selected index
 
     if [[ "$GPU_SELECTION" == "all" ]]; then
-        SELECTED_GPUS="$(paste -sd, <<<"$available_indices")"
+        SELECTED_GPUS="$(paste -sd, - <<<"$available_indices")"
     else
         SELECTED_GPUS="$GPU_SELECTION"
         IFS=',' read -r -a selected <<<"$SELECTED_GPUS"
@@ -1179,7 +1189,8 @@ payload = {
         }
     ],
     "temperature": 0,
-    "max_tokens": 32,
+    "max_tokens": 512,
+    "chat_template_kwargs": {"enable_thinking": False},
 }
 with open(sys.argv[1], "w", encoding="utf-8") as handle:
     json.dump(payload, handle, indent=2)
@@ -1549,8 +1560,8 @@ else
 fi
 
 log "Launching named vLLM container: $CONTAINER_NAME"
-"${SERVER_COMMAND[@]}" >/dev/null
 STARTED_SERVER=true
+"${SERVER_COMMAND[@]}" >/dev/null
 
 docker logs --follow "$CONTAINER_NAME" >>"$SERVER_LOG" 2>&1 &
 LOG_FOLLOW_PID=$!

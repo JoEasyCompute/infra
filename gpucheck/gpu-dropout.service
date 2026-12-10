@@ -13,6 +13,7 @@ RestartSec=10
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
+PrivateTmp=yes
 
 [Install]
 WantedBy=multi-user.target

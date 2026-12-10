@@ -1,8 +1,10 @@
+#include <cerrno>
+#include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
-#include <ctime>
 #include <cuda_runtime.h>
 
 #define CUDA_CHECK(call)                                                       \
@@ -45,22 +47,36 @@ static void usage(const char *argv0) {
             argv0);
 }
 
+static bool parse_int_arg(const char *s, int *out) {
+    if (s == nullptr || *s == '\0') {
+        return false;
+    }
+    errno = 0;
+    char *end = nullptr;
+    long val = std::strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || val < INT_MIN || val > INT_MAX) {
+        return false;
+    }
+    *out = static_cast<int>(val);
+    return true;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && (std::strcmp(argv[1], "-h") == 0 || std::strcmp(argv[1], "--help") == 0)) {
         usage(argv[0]);
         return EXIT_SUCCESS;
     }
 
-    int seconds = (argc > 1) ? atoi(argv[1]) : 30;
-    int device_id = (argc > 2) ? atoi(argv[2]) : 0;
+    int seconds = 30;
+    int device_id = 0;
 
-    if (seconds <= 0) {
-        fprintf(stderr, "Invalid runtime: %d\n", seconds);
+    if (argc > 1 && (!parse_int_arg(argv[1], &seconds) || seconds <= 0)) {
+        fprintf(stderr, "Invalid runtime: %s\n", argv[1]);
         usage(argv[0]);
         return EXIT_FAILURE;
     }
-    if (device_id < 0) {
-        fprintf(stderr, "Invalid device id: %d\n", device_id);
+    if (argc > 2 && (!parse_int_arg(argv[2], &device_id) || device_id < 0)) {
+        fprintf(stderr, "Invalid device id: %s\n", argv[2]);
         usage(argv[0]);
         return EXIT_FAILURE;
     }
@@ -84,14 +100,14 @@ int main(int argc, char **argv) {
     CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&d_sink), sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(d_sink, 0, sizeof(uint32_t)));
 
-    time_t start = time(nullptr);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
     uint32_t launch = 0;
-    while (time(nullptr) - start < seconds) {
+    do {
         printf("running kernel...\n");
         stress_kernel<<<blocks, threads>>>(d_sink, launch++);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaDeviceSynchronize());
-    }
+    } while (std::chrono::steady_clock::now() < deadline);
 
     uint32_t h_sink = 0;
     CUDA_CHECK(cudaMemcpy(&h_sink, d_sink, sizeof(uint32_t),

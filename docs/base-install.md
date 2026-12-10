@@ -335,7 +335,7 @@ expose the commands as `fdfind` and `batcat`.
 | CUDA keyring | `cuda-keyring_1.1-1_all.deb` installed to authenticate NVIDIA apt repo |
 | CUDA PATH | `/etc/profile.d/cuda.sh` written — adds `/usr/local/cuda/bin` and `lib64` for all users |
 | Shell aliases | `~/.aliases` is installed from repo root; `~/.bashrc`, `~/.zshrc`, and `~/.config/fish/config.fish` are updated to source the managed alias files |
-| SSH / sudo access | `~/.ssh/authorized_keys` updated with the repo key; `/etc/sudoers.d/99-infra-<user>` grants passwordless sudo if the user did not already have it; `install/user-bootstrap.sh` provides the same access bootstrap as a standalone helper |
+| SSH / sudo access | `~/.ssh/authorized_keys` updated with the repo key; `/etc/sudoers.d/99-infra-uid-<uid>` grants passwordless sudo if the user did not already have it; `install/user-bootstrap.sh` provides the same access bootstrap as a standalone helper; SSH password login hardening skips cleanly when run as root without `SUDO_USER` and handles socket-activated `ssh.socket` |
 | PCIe boot policy | `/etc/default/grub.d/99-infra-pcie-aspm.cfg` appends `pcie_aspm=off`, `pci=noaer`, `pci=realloc=on`, `pcie_aspm.policy=performance`, and `nvme_core.default_ps_max_latency_us=0` to the boot command line |
 | DCGM service | `nvidia-dcgm` enabled and started |
 | Chrony service | `chrony` enabled and started for NTP sync |
@@ -599,7 +599,7 @@ This means `disktest.sh` can be run immediately after a reboot following
 | `~/.aliases` | Bash alias file copied from repo root by `base-install.sh` |
 | `~/.aliases.fish` | Fish wrapper file generated from `~/.aliases` and sourced by `config.fish` |
 | `~/.ssh/authorized_keys` | Target user authorized key file updated with the repo SSH key |
-| `/etc/sudoers.d/99-infra-<user>` | Passwordless sudo drop-in for the target user if not already present |
+| `/etc/sudoers.d/99-infra-uid-<uid>` | Passwordless sudo drop-in for the target user if not already present |
 | `/usr/share/keyrings/cuda-archive-keyring.gpg` | NVIDIA apt repo signing key |
 | `/etc/apt/sources.list.d/cuda-*.list` | NVIDIA CUDA apt source |
 | `/etc/apt/sources.list.d/*graphics-drivers*` | graphics-drivers PPA source |

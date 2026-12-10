@@ -127,6 +127,7 @@ while [[ $# -gt 0 ]]; do
         --dry-run)  DRY_RUN=true ;;
         --force)    FORCE=true ;;
         --device)
+            [[ $# -ge 2 ]] || die "--device requires an argument"
             TARGETS_EXPLICIT=true
             IFS=',' read -r -a _device_args <<< "$2"
             for _device in "${_device_args[@]}"; do
@@ -134,11 +135,23 @@ while [[ $# -gt 0 ]]; do
             done
             shift
             ;;
-        --exclude)  EXCLUDE_DEVS+=("$2"); shift ;;
+        --exclude)
+            [[ $# -ge 2 ]] || die "--exclude requires an argument"
+            EXCLUDE_DEVS+=("$2")
+            shift
+            ;;
         --json)     OUTPUT_JSON=true ;;
-        --log-dir)  LOG_DIR="$2"; shift ;;
+        --log-dir)
+            [[ $# -ge 2 ]] || die "--log-dir requires an argument"
+            LOG_DIR="$2"
+            shift
+            ;;
         --save-baseline) SAVE_BASELINE=true ;;
-        --compare)  BASELINE_FILE="$2"; shift ;;
+        --compare)
+            [[ $# -ge 2 ]] || die "--compare requires an argument"
+            BASELINE_FILE="$2"
+            shift
+            ;;
         --help|-h)  usage ;;
         *) die "Unknown option: $1" ;;
     esac
@@ -311,6 +324,17 @@ declare -A DEV_TYPE   # ssd | hdd | nvme | unknown
 declare -A DEV_SIZE   # human-readable
 declare -A DEV_MODEL
 
+canonicalize_device() {
+    local dev="$1"
+    local resolved
+    resolved=$(readlink -f "$dev" 2>/dev/null || true)
+    if [[ -n "$resolved" ]]; then
+        printf '%s\n' "$resolved"
+    else
+        printf '%s\n' "$dev"
+    fi
+}
+
 discover_devices() {
     header "Device Discovery"
 
@@ -320,14 +344,18 @@ discover_devices() {
     if [[ ${#TARGET_DEVS[@]} -gt 0 ]]; then
         for dev in "${TARGET_DEVS[@]}"; do
             [[ -b "$dev" ]] || die "Device not found: $dev"
-            [[ -n "${seen[$dev]:-}" ]] && continue
-            seen["$dev"]=1
-            devices+=("$dev")
+            local canon
+            canon=$(canonicalize_device "$dev")
+            [[ -b "$canon" ]] || die "Resolved device not found: $canon (from $dev)"
+            [[ -n "${seen[$canon]:-}" ]] && continue
+            seen["$canon"]=1
+            devices+=("$canon")
         done
     else
         # Enumerate non-partition block devices
         while IFS= read -r dev; do
-            local candidate="/dev/$dev"
+            local candidate
+            candidate=$(canonicalize_device "/dev/$dev")
             [[ -n "${seen[$candidate]:-}" ]] && continue
             seen["$candidate"]=1
             devices+=("$candidate")
@@ -336,9 +364,13 @@ discover_devices() {
 
     if [[ ${#EXCLUDE_DEVS[@]} -gt 0 ]]; then
         local filtered=()
+        local -a canon_excludes=()
+        for excl in "${EXCLUDE_DEVS[@]}"; do
+            canon_excludes+=("$(canonicalize_device "$excl")")
+        done
         for dev in "${devices[@]}"; do
             local skip=false
-            for excl in "${EXCLUDE_DEVS[@]}"; do
+            for excl in "${canon_excludes[@]}"; do
                 [[ "$dev" == "$excl" ]] && skip=true && break
             done
             $skip || filtered+=("$dev")
@@ -477,7 +509,7 @@ interactive_select_devices() {
         local count=0
         local idx
         for ((idx=0; idx<total; idx++)); do
-            (( count += selected_flags[idx] ))
+            count=$(( count + selected_flags[idx] ))
         done
         echo "$count"
     }
@@ -516,6 +548,9 @@ interactive_select_devices() {
         redrawn=true
     }
 
+    trap '_interactive_disk_cleanup' EXIT
+    trap '_interactive_disk_cleanup; exit 130' INT
+    trap '_interactive_disk_cleanup; exit 143' TERM
     printf '\033[?25l'
 
     while true; do
@@ -524,13 +559,15 @@ interactive_select_devices() {
         local key=""
         local key2=""
         local key3=""
-        IFS= read -rsn1 key || { _interactive_disk_cleanup; die "Interactive selection cancelled"; }
+        IFS= read -rsn1 key || { _interactive_disk_cleanup; trap - EXIT INT TERM; die "Interactive selection cancelled"; }
 
         case "$key" in
             "")
                 selected=()
                 for ((i=0; i<total; i++)); do
-                    (( selected_flags[i] )) && selected+=("${DEVICES[i]}")
+                    if (( selected_flags[i] )); then
+                        selected+=("${DEVICES[i]}")
+                    fi
                 done
 
                 if [[ ${#selected[@]} -eq 0 ]]; then
@@ -540,6 +577,7 @@ interactive_select_devices() {
 
                 DEVICES=("${selected[@]}")
                 _interactive_disk_cleanup
+                trap - EXIT INT TERM
                 log "Interactive selection: ${#DEVICES[@]} disk(s)"
                 for dev in "${DEVICES[@]}"; do
                     info "  ${BOLD}$dev${RESET} [${DEV_TYPE[$dev]}] ${DEV_SIZE[$dev]} — ${DEV_MODEL[$dev]}"
@@ -567,6 +605,7 @@ interactive_select_devices() {
                 ;;
             [Qq])
                 _interactive_disk_cleanup
+                trap - EXIT INT TERM
                 die "Interactive selection cancelled"
                 ;;
             $'\x1b')
@@ -575,11 +614,11 @@ interactive_select_devices() {
                     read -rsn1 -t 0.1 key3 || true
                     case "$key3" in
                         A)
-                            (( current = (current - 1 + total) % total ))
+                            current=$(( (current - 1 + total) % total ))
                             status_message="Focused ${DEVICES[current]}"
                             ;;
                         B)
-                            (( current = (current + 1) % total ))
+                            current=$(( (current + 1) % total ))
                             status_message="Focused ${DEVICES[current]}"
                             ;;
                     esac
@@ -605,11 +644,13 @@ check_device_safety() {
         local safe=true
         local reasons=()
         local name
-        name=$(basename "$dev")
+        local real_dev
+        real_dev=$(canonicalize_device "$dev")
+        name=$(basename "$real_dev")
 
         # ── 1. Mounted partitions (direct or child) ───────────────────────────
         local mounts
-        mounts=$(lsblk -n -o MOUNTPOINT "$dev" 2>/dev/null | grep -v '^$' || true)
+        mounts=$(lsblk -n -o MOUNTPOINT "$real_dev" 2>/dev/null | grep -v '^$' || true)
         if [[ -n "$mounts" ]]; then
             safe=false
             # Flag root/boot specially
@@ -622,29 +663,57 @@ check_device_safety() {
             fi
         fi
 
+        # ── 1b. Storage-stack / multi-device filesystem signatures ────────────
+        local fstypes
+        fstypes=$(lsblk -n -o FSTYPE "$real_dev" 2>/dev/null \
+            | grep -Eio '^(zfs_member|linux_raid_member|LVM2_member|crypto_LUKS|bcache|btrfs)$' \
+            | sort -u | tr '\n' ' ' | xargs || true)
+        if [[ -n "$fstypes" ]]; then
+            safe=false
+            reasons+=("contains protected filesystem/stack signature(s): $fstypes")
+        fi
+
         # ── 2. mdadm RAID member ──────────────────────────────────────────────
-        if [[ -f /proc/mdstat ]]; then
-            if grep -q "$name" /proc/mdstat 2>/dev/null; then
-                safe=false
-                local md_array
-                md_array=$(grep -l "$name" /sys/block/md*/slaves/ 2>/dev/null \
-                    | grep -oP 'md\d+' | head -1 || echo "md array")
-                reasons+=("is member of software RAID: $md_array")
+        local md_array=""
+        local slave_path slave_name
+        for slave_path in /sys/block/md*/slaves/*; do
+            [[ -e "$slave_path" ]] || continue
+            slave_name=$(basename "$slave_path")
+            if [[ "$slave_name" == "$name" || "$slave_name" =~ ^${name}p?[0-9]+$ ]]; then
+                md_array=$(basename "$(dirname "$(dirname "$slave_path")")")
+                break
             fi
+        done
+        if [[ -n "$md_array" ]]; then
+            safe=false
+            reasons+=("is member of software RAID: $md_array")
+        elif [[ -f /proc/mdstat ]] && grep -Eq "(^|[^[:alnum:]_])${name}(p?[0-9]+)?(\[[0-9]+\])?([^[:alnum:]_]|$)" /proc/mdstat 2>/dev/null; then
+            safe=false
+            reasons+=("is member of software RAID: md array")
         fi
 
         # ── 3. LVM Physical Volume ────────────────────────────────────────────
         if command -v pvs &>/dev/null; then
-            if pvs "$dev" &>/dev/null 2>&1 || \
-               pvs 2>/dev/null | grep -q "$name"; then
+            local pv_match=false
+            local vg=""
+            local pv_path pv_vg pv_real
+            while read -r pv_path pv_vg _; do
+                [[ -n "$pv_path" ]] || continue
+                pv_real=$(canonicalize_device "$pv_path")
+                if [[ "$pv_real" == "$real_dev" || "$pv_real" =~ ^${real_dev}p?[0-9]+$ ]]; then
+                    pv_match=true
+                    vg="${pv_vg:-unknown VG}"
+                    break
+                fi
+            done < <(pvs --noheadings -o pv_name,vg_name 2>/dev/null || true)
+            if $pv_match || pvs "$real_dev" &>/dev/null 2>&1; then
                 safe=false
-                local vg
-                vg=$(pvs --noheadings -o vg_name "$dev" 2>/dev/null | xargs || echo "unknown VG")
+                [[ -z "$vg" ]] && vg=$(pvs --noheadings -o vg_name "$real_dev" 2>/dev/null | xargs || echo "unknown VG")
                 reasons+=("is an LVM Physical Volume (VG: $vg)")
             fi
         else
             # Fallback: check for LVM signature via lsblk TYPE
-            if lsblk -n -o TYPE "$dev" 2>/dev/null | grep -q "lvm"; then
+            if lsblk -n -o TYPE "$real_dev" 2>/dev/null | grep -qw "lvm"; then
                 safe=false
                 reasons+=("appears to be an LVM PV (pvs not available for details)")
             fi
@@ -652,11 +721,28 @@ check_device_safety() {
 
         # ── 4. ZFS vdev ───────────────────────────────────────────────────────
         if command -v zpool &>/dev/null; then
-            if zpool status 2>/dev/null | grep -q "$name"; then
+            local zp=""
+            local cur_pool="" zline ztok zreal
+            while IFS= read -r zline; do
+                if [[ "$zline" =~ ^[[:space:]]*pool:[[:space:]]*([^[:space:]]+) ]]; then
+                    cur_pool="${BASH_REMATCH[1]}"
+                    continue
+                fi
+                read -r ztok _ <<< "$zline" || true
+                [[ -n "$ztok" ]] || continue
+                if [[ "$ztok" == /dev/* ]]; then
+                    zreal=$(canonicalize_device "$ztok")
+                    if [[ "$zreal" == "$real_dev" || "$zreal" =~ ^${real_dev}p?[0-9]+$ ]]; then
+                        zp="${cur_pool:-unknown pool}"
+                        break
+                    fi
+                elif [[ "$ztok" == "$name" || "$ztok" =~ ^${name}p?[0-9]+$ ]]; then
+                    zp="${cur_pool:-unknown pool}"
+                    break
+                fi
+            done < <(zpool status -P 2>/dev/null || zpool status 2>/dev/null || true)
+            if [[ -n "$zp" ]]; then
                 safe=false
-                local zp
-                zp=$(zpool status 2>/dev/null | grep -B20 "$name" \
-                    | grep "pool:" | awk '{print $2}' | head -1 || echo "unknown pool")
                 reasons+=("is a ZFS vdev in pool: $zp")
             fi
         fi
@@ -821,6 +907,7 @@ interactive_confirm_run() {
 # =============================================================================
 
 advise_schedulers() {
+    local apply_changes="${1:-false}"
     header "I/O Scheduler Recommendations"
 
     local changed=false
@@ -885,7 +972,9 @@ advise_schedulers() {
             warn "$dev [$type] — scheduler '$current' → recommend '$optimal' ($reason)"
             warn "$dev — Available: $available"
 
-            if [[ $EUID -eq 0 ]] && echo "$available" | grep -qw "$optimal"; then
+            if [[ "$apply_changes" == "true" && $EUID -eq 0 && "$DRY_RUN" == "false" && "$MODE" != "health" ]] \
+                && ${DEV_SAFE[$dev]:-false} \
+                && echo "$available" | grep -qw "$optimal"; then
                 echo "$optimal" > "$sched_file" 2>/dev/null && {
                     info "  Applied '$optimal' to $dev"
                     changed=true
@@ -946,6 +1035,64 @@ run_fio_safe() {
 # SMART / HEALTH CHECKS
 # =============================================================================
 
+get_smart_temperature() {
+    local dev="$1"
+    local smartlog="${2:-}"
+    local temp=""
+
+    # Prefer smartctl JSON output (clean across ATA, SCSI, and NVMe)
+    if command -v smartctl &>/dev/null; then
+        temp=$(smartctl -j -A "$dev" 2>/dev/null | python3 -c "
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+val = None
+if isinstance(d.get('temperature'), dict):
+    val = d['temperature'].get('current')
+if val is None and isinstance(d.get('nvme_smart_health_information_log'), dict):
+    val = d['nvme_smart_health_information_log'].get('temperature')
+if isinstance(val, (int, float)) and -20 <= val <= 150:
+    print(int(round(val)))
+" 2>/dev/null || true)
+    fi
+
+    if [[ -n "$temp" ]]; then
+        printf '%s\n' "$temp"
+        return 0
+    fi
+
+    # Text fallback: NVMe/SCSI "Temperature: NN Celsius" or ATA column 10 raw value
+    local raw_text=""
+    if [[ -n "$smartlog" && -f "$smartlog" ]]; then
+        raw_text=$(cat "$smartlog" 2>/dev/null || true)
+    elif command -v smartctl &>/dev/null; then
+        raw_text=$(smartctl -A "$dev" 2>/dev/null || true)
+    fi
+
+    if [[ -n "$raw_text" ]]; then
+        temp=$(printf '%s\n' "$raw_text" | awk '
+            /^[[:space:]]*Temperature:[[:space:]]*[0-9]+/ {
+                for (i = 2; i <= NF; i++) {
+                    if ($i ~ /^[0-9]+$/) { print $i; exit }
+                }
+            }
+            /Temperature_Celsius|Airflow_Temperature_Cel/ {
+                if (NF >= 10) {
+                    val = $10
+                    sub(/[^0-9].*/, "", val)
+                    if (val ~ /^[0-9]+$/) { print val; exit }
+                }
+            }
+        ' || true)
+    fi
+
+    if [[ "$temp" =~ ^[0-9]+$ ]] && (( temp <= 150 )); then
+        printf '%s\n' "$temp"
+    fi
+}
+
 check_smart() {
     local dev="$1"
     local devname
@@ -997,8 +1144,7 @@ check_smart() {
 
     # Temperature
     local temp
-    temp=$(grep -i "Temperature_Celsius\|Temperature:" "$smartlog" 2>/dev/null \
-        | awk '{print $NF}' | head -1 | tr -cd '0-9' || echo "")
+    temp=$(get_smart_temperature "$dev" "$smartlog")
     if [[ -n "$temp" ]]; then
         if [[ "$temp" -gt 70 ]]; then
             warn "$dev — Temperature: ${temp}°C (HIGH)"
@@ -1118,14 +1264,25 @@ print(round(j['write']['iops']))
 " 2>/dev/null || echo "0")
 
         FIO_LAT_P99_US=$(python3 -c "
-import json,sys
-d=json.load(open('$outfile'))
-j=d['jobs'][0]
-# p99 in nanoseconds → µs
-lat=j['read']['clat_ns'].get('percentile',{}).get('99.000000',0)
-if lat==0:
-    lat=j['read']['lat_ns'].get('percentile',{}).get('99.000000',0)
-print(round(lat/1000,1))
+import json, sys
+d = json.load(open('$outfile'))
+j = d['jobs'][0]
+def get_p99(section):
+    if not isinstance(section, dict):
+        return 0
+    for key in ('clat_ns', 'lat_ns'):
+        val = section.get(key, {}).get('percentile', {}).get('99.000000', 0)
+        if val:
+            return val
+    return 0
+lat = 0
+if j.get('read', {}).get('total_ios', 0) > 0 or j.get('read', {}).get('io_bytes', 0) > 0:
+    lat = get_p99(j.get('read'))
+if lat == 0 and j.get('sync', {}).get('total_ios', 0) > 0:
+    lat = get_p99(j.get('sync'))
+if lat == 0 and (j.get('write', {}).get('total_ios', 0) > 0 or j.get('write', {}).get('io_bytes', 0) > 0):
+    lat = get_p99(j.get('write'))
+print(round(lat / 1000, 1))
 " 2>/dev/null || echo "0")
     else
         FIO_BW_READ=0; FIO_BW_WRITE=0
@@ -1152,26 +1309,32 @@ test_sequential() {
     TIMEOUT_SECS=$(( runtime * 2 + 60 ))
 
     # Sequential READ
+    local rc=0
     run_fio_safe "$dev" "seq_read" \
         --rw=read --bs=1M --iodepth=32 \
-        --numjobs=1 --runtime="$runtime" --time_based
+        --numjobs=1 --runtime="$runtime" --time_based || rc=$?
 
     local read_mb="$FIO_BW_READ"
     info "  Sequential read:  ${read_mb} MB/s"
-    if python3 -c "exit(0 if float('${read_mb}') >= $MIN_SEQ_READ_MB else 1)" 2>/dev/null; then
+    if [[ "$rc" -ne 0 ]]; then
+        fail "$dev — Sequential read failed (fio exit $rc)"
+    elif python3 -c "exit(0 if float('${read_mb}') >= $MIN_SEQ_READ_MB else 1)" 2>/dev/null; then
         pass "$dev — Sequential read: ${read_mb} MB/s (threshold: ${MIN_SEQ_READ_MB} MB/s)"
     else
         fail "$dev — Sequential read: ${read_mb} MB/s (below threshold: ${MIN_SEQ_READ_MB} MB/s)"
     fi
 
     # Sequential WRITE
+    rc=0
     run_fio_safe "$dev" "seq_write" \
         --rw=write --bs=1M --iodepth=32 \
-        --numjobs=1 --runtime="$runtime" --time_based
+        --numjobs=1 --runtime="$runtime" --time_based || rc=$?
 
     local write_mb="$FIO_BW_WRITE"
     info "  Sequential write: ${write_mb} MB/s"
-    if python3 -c "exit(0 if float('${write_mb}') >= $MIN_SEQ_WRITE_MB else 1)" 2>/dev/null; then
+    if [[ "$rc" -ne 0 ]]; then
+        fail "$dev — Sequential write failed (fio exit $rc)"
+    elif python3 -c "exit(0 if float('${write_mb}') >= $MIN_SEQ_WRITE_MB else 1)" 2>/dev/null; then
         pass "$dev — Sequential write: ${write_mb} MB/s (threshold: ${MIN_SEQ_WRITE_MB} MB/s)"
     else
         fail "$dev — Sequential write: ${write_mb} MB/s (below threshold: ${MIN_SEQ_WRITE_MB} MB/s)"
@@ -1195,27 +1358,39 @@ test_random_io() {
     TIMEOUT_SECS=$(( runtime + 30 ))
 
     # Queue depth sweep
+    local qd32_rc=0
     for qd in 1 4 16 32; do
+        local qd_rc=0
         run_fio_safe "$dev" "rand_read_qd${qd}" \
             --rw=randread --bs=4k --iodepth="$qd" \
-            --numjobs=1 --runtime="$runtime" --time_based
+            --numjobs=1 --runtime="$runtime" --time_based || qd_rc=$?
 
+        if [[ "$qd_rc" -ne 0 ]]; then
+            fail "$dev — Random 4K read QD${qd} failed (fio exit $qd_rc)"
+        fi
+        [[ "$qd" -eq 32 ]] && qd32_rc="$qd_rc"
         info "  randread  QD${qd}: ${FIO_IOPS_READ} IOPS  (p99 lat: ${FIO_LAT_P99_US} µs)"
     done
 
     # Save QD32 read IOPS as the headline number
     local headline_iops="$FIO_IOPS_READ"
-    if python3 -c "exit(0 if int('${headline_iops}') >= $MIN_RAND_READ_IOPS else 1)" 2>/dev/null; then
-        pass "$dev — Random 4K read QD32: ${headline_iops} IOPS"
-    else
-        fail "$dev — Random 4K read QD32: ${headline_iops} IOPS (threshold: ${MIN_RAND_READ_IOPS})"
+    if [[ "$qd32_rc" -eq 0 ]]; then
+        if python3 -c "exit(0 if int('${headline_iops}') >= $MIN_RAND_READ_IOPS else 1)" 2>/dev/null; then
+            pass "$dev — Random 4K read QD32: ${headline_iops} IOPS"
+        else
+            fail "$dev — Random 4K read QD32: ${headline_iops} IOPS (threshold: ${MIN_RAND_READ_IOPS})"
+        fi
     fi
 
     # Mixed 70/30 read/write
+    local mix_rc=0
     run_fio_safe "$dev" "randrw_7030" \
         --rw=randrw --rwmixread=70 --bs=4k --iodepth=16 \
-        --numjobs=1 --runtime="$runtime" --time_based
+        --numjobs=1 --runtime="$runtime" --time_based || mix_rc=$?
 
+    if [[ "$mix_rc" -ne 0 ]]; then
+        fail "$dev — Random 4K mixed 70/30 QD16 failed (fio exit $mix_rc)"
+    fi
     info "  mixed 70/30 QD16: read=${FIO_IOPS_READ} IOPS  write=${FIO_IOPS_WRITE} IOPS"
 }
 
@@ -1235,15 +1410,18 @@ test_latency() {
     log "Latency profile (QD1): $dev"
     TIMEOUT_SECS=$(( runtime + 30 ))
 
+    local lat_rc=0
     run_fio_safe "$dev" "lat_qd1" \
         --rw=randread --bs=4k --iodepth=1 \
         --numjobs=1 --runtime="$runtime" --time_based \
-        --percentile_list=50:95:99:99.9
+        --percentile_list=50:95:99:99.9 || lat_rc=$?
 
     local p99="$FIO_LAT_P99_US"
     info "  QD1 random read p99 latency: ${p99} µs"
 
-    if python3 -c "exit(0 if float('${p99}') <= $MAX_LATENCY_US and float('${p99}') > 0 else 1)" 2>/dev/null; then
+    if [[ "$lat_rc" -ne 0 ]]; then
+        fail "$dev — QD1 latency test failed (fio exit $lat_rc)"
+    elif python3 -c "exit(0 if float('${p99}') <= $MAX_LATENCY_US and float('${p99}') > 0 else 1)" 2>/dev/null; then
         pass "$dev — QD1 p99 latency: ${p99} µs (threshold: ${MAX_LATENCY_US} µs)"
     else
         warn "$dev — QD1 p99 latency: ${p99} µs (threshold: ${MAX_LATENCY_US} µs)"
@@ -1273,26 +1451,39 @@ test_stress() {
     log "Stress test (${runtime}s): $dev — monitoring for thermal throttle & SLC cache exhaustion"
     TIMEOUT_SECS=$(( runtime * 2 + 120 ))
 
+    local stress_failed=false
+
     # Sustained sequential write — will expose SLC cache cliff on TLC/QLC drives
+    local rc_write=0
     run_fio_safe "$dev" "stress_seq_write" \
         --rw=write --bs=128k --iodepth=32 \
-        --numjobs=2 --runtime="$runtime" --time_based
+        --numjobs=2 --runtime="$runtime" --time_based || rc_write=$?
 
     info "  Sustained write avg: ${FIO_BW_WRITE} MB/s over ${runtime}s"
+    if [[ "$rc_write" -ne 0 ]]; then
+        fail "$dev — Stress sustained write failed (fio exit $rc_write)"
+        stress_failed=true
+    fi
 
     # Mixed stress
+    local rc_mixed=0
     run_fio_safe "$dev" "stress_mixed" \
         --rw=randrw --rwmixread=50 --bs=4k --iodepth=32 \
-        --numjobs=4 --runtime="$runtime" --time_based
+        --numjobs=4 --runtime="$runtime" --time_based || rc_mixed=$?
 
     info "  Mixed stress avg:  read=${FIO_IOPS_READ} IOPS  write=${FIO_IOPS_WRITE} IOPS"
+    if [[ "$rc_mixed" -ne 0 ]]; then
+        fail "$dev — Stress mixed load failed (fio exit $rc_mixed)"
+        stress_failed=true
+    fi
 
-    pass "$dev — Stress test completed (${runtime}s)"
+    if ! $stress_failed; then
+        pass "$dev — Stress test completed (${runtime}s)"
+    fi
 
     # Re-check temperature after stress
     local temp
-    temp=$(smartctl -A "$dev" 2>/dev/null \
-        | grep -i "Temperature_Celsius" | awk '{print $NF}' | tr -cd '0-9' || echo "")
+    temp=$(get_smart_temperature "$dev")
     if [[ -n "$temp" ]]; then
         if [[ "$temp" -gt 70 ]]; then
             fail "$dev — Post-stress temperature: ${temp}°C (CRITICAL)"
@@ -1320,7 +1511,7 @@ test_parallel() {
     {
         echo "[global]"
         echo "direct=1"
-        echo "ioengine=libaio"
+        echo "ioengine=$FIO_ENGINE"
         echo "rw=read"
         echo "bs=1M"
         echo "iodepth=16"
@@ -1338,20 +1529,32 @@ test_parallel() {
     } > "$fio_cfg"
 
     local parallel_out="$LOG_DIR/fio_parallel_result.json"
-    fio "$fio_cfg" --output="$parallel_out" --output-format=json > /dev/null 2>&1 || true
+    local parallel_err="$LOG_DIR/fio_parallel.stderr.log"
+    local fio_rc=0
+    fio "$fio_cfg" --output="$parallel_out" --output-format=json > /dev/null 2>"$parallel_err" || fio_rc=$?
 
-    if [[ -f "$parallel_out" ]]; then
-        local agg_bw
-        agg_bw=$(python3 -c "
+    if [[ "$fio_rc" -ne 0 || ! -s "$parallel_out" ]]; then
+        local err_detail=""
+        [[ -s "$parallel_err" ]] && err_detail=": $(tail -n 1 "$parallel_err" | tr -d '\r')"
+        fail "Multi-disk parallel test failed (fio exit $fio_rc)${err_detail}"
+        return 0
+    fi
+
+    local agg_bw
+    agg_bw=$(python3 -c "
 import json
 d=json.load(open('$parallel_out'))
 total=sum(j['read']['bw'] for j in d['jobs'])
 print(round(total/1024,1))
-" 2>/dev/null || echo "?")
-        info "  Aggregate sequential read: ${agg_bw} MB/s across ${#devs[@]} disks"
+" 2>/dev/null || echo "")
+    if [[ -z "$agg_bw" ]]; then
+        fail "Multi-disk parallel test produced unreadable fio JSON output"
+        return 0
+    fi
+    info "  Aggregate sequential read: ${agg_bw} MB/s across ${#devs[@]} disks"
 
-        # Per-disk numbers
-        python3 - "$parallel_out" "${devs[@]}" <<'PYEOF' 2>/dev/null || true
+    # Per-disk numbers
+    python3 - "$parallel_out" "${devs[@]}" <<'PYEOF' 2>/dev/null || true
 import json, sys
 data = json.load(open(sys.argv[1]))
 devs = sys.argv[2:]
@@ -1359,8 +1562,7 @@ for job in data['jobs']:
     bw = round(job['read']['bw']/1024, 1)
     print(f"  {job['jobname']}: {bw} MB/s")
 PYEOF
-        pass "Multi-disk parallel test completed — see log for per-disk breakdown"
-    fi
+    pass "Multi-disk parallel test completed — see log for per-disk breakdown"
 }
 
 # =============================================================================
@@ -1372,17 +1574,26 @@ test_filesystem() {
     local devname
     devname=$(basename "$dev")
 
-    # Find a mounted filesystem on this device or a partition of it
-    local mount_point
-    mount_point=$(lsblk -n -o MOUNTPOINT "$dev" 2>/dev/null | grep -v '^$' | head -1 || true)
-
-    # Also check partitions
-    if [[ -z "$mount_point" ]]; then
-        mount_point=$(lsblk -n -o MOUNTPOINT "${dev}"* 2>/dev/null | grep -v '^$' | head -1 || true)
+    if ! ${DEV_SAFE[$dev]:-false}; then
+        warn "$dev — Skipping filesystem layer test (device not safe)"
+        return
     fi
 
+    # Find a safe, writable mounted filesystem on this device or its partitions
+    local mount_point="" mp
+    while IFS= read -r mp; do
+        [[ -n "$mp" ]] || continue
+        [[ "$mp" == "[SWAP]" ]] && continue
+        case "$mp" in
+            /|/boot|/boot/*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*) continue ;;
+        esac
+        [[ -d "$mp" && -w "$mp" ]] || continue
+        mount_point="$mp"
+        break
+    done < <(lsblk -n -o MOUNTPOINT "$dev" 2>/dev/null || true)
+
     if [[ -z "$mount_point" ]]; then
-        info "  No mounted filesystem found on $dev — skipping FS layer test"
+        info "  No safe writable mounted filesystem found on $dev — skipping FS layer test"
         return
     fi
 
@@ -1392,22 +1603,26 @@ test_filesystem() {
     fstype=$(findmnt -n -o FSTYPE "$mount_point" 2>/dev/null || echo "unknown")
     info "  Filesystem: $fstype at $mount_point"
 
-    local testfile="$mount_point/.disktest_$RANDOM"
+    local testfile="${mount_point%/}/.disktest_$$_${RANDOM}"
+    TIMEOUT_SECS=90
 
     # fsync latency test (critical for Docker/overlay workloads)
-    run_fio "$testfile" "fs_fsync" \
+    local fs_rc=0
+    run_fio_safe "$testfile" "fs_fsync" \
         --ioengine=sync --rw=write --bs=4k --iodepth=1 \
-        --fsync=1 --numjobs=1 --runtime=30 --time_based \
-        --fallocate=none
+        --size=64M --fsync=1 --numjobs=1 --runtime=30 --time_based \
+        --fallocate=none || fs_rc=$?
+
+    rm -f "$testfile" 2>/dev/null || true
 
     info "  fsync write: ${FIO_BW_WRITE} MB/s  (p99 lat: ${FIO_LAT_P99_US} µs)"
-    if python3 -c "exit(0 if float('${FIO_LAT_P99_US}') <= 50000 and float('${FIO_LAT_P99_US}') > 0 else 1)" 2>/dev/null; then
+    if [[ "$fs_rc" -ne 0 ]]; then
+        fail "$dev — FS fsync test failed (fio exit $fs_rc)"
+    elif python3 -c "exit(0 if float('${FIO_LAT_P99_US}') <= 50000 and float('${FIO_LAT_P99_US}') > 0 else 1)" 2>/dev/null; then
         pass "$dev — FS fsync p99 latency: ${FIO_LAT_P99_US} µs"
     else
         warn "$dev — FS fsync p99 latency: ${FIO_LAT_P99_US} µs (may indicate FS stalls)"
     fi
-
-    rm -f "$testfile"* 2>/dev/null || true
 }
 
 # =============================================================================
@@ -1648,6 +1863,53 @@ print_summary() {
     fi
 }
 
+compare_baseline() {
+    local baseline_file="$1"
+    local current_json="$LOG_DIR/disktest_results.json"
+
+    header "Baseline Comparison"
+    if [[ ! -f "$baseline_file" ]]; then
+        warn "Baseline file not found: $baseline_file"
+        return 0
+    fi
+    if [[ ! -f "$current_json" ]]; then
+        emit_json > /dev/null 2>&1 || true
+    fi
+    if [[ ! -f "$current_json" ]]; then
+        warn "Current results JSON unavailable for baseline comparison"
+        return 0
+    fi
+
+    python3 - "$baseline_file" "$current_json" <<'PYEOF' || warn "Failed to compare against baseline: $baseline_file"
+import json, sys
+base_path, cur_path = sys.argv[1], sys.argv[2]
+with open(base_path, encoding="utf-8") as fh:
+    base = json.load(fh)
+with open(cur_path, encoding="utf-8") as fh:
+    cur = json.load(fh)
+bs = base.get("summary", {})
+cs = cur.get("summary", {})
+print(f"  Baseline ({base.get('timestamp', 'unknown')}): "
+      f"pass={bs.get('passed', 0)} warn={bs.get('warned', 0)} fail={bs.get('failed', 0)}")
+print(f"  Current  ({cur.get('timestamp', 'unknown')}): "
+      f"pass={cs.get('passed', 0)} warn={cs.get('warned', 0)} fail={cs.get('failed', 0)}")
+base_fails = {r for r in base.get("all_results", []) if r.startswith("FAIL:")}
+cur_fails = {r for r in cur.get("all_results", []) if r.startswith("FAIL:")}
+new_fails = sorted(cur_fails - base_fails)
+resolved_fails = sorted(base_fails - cur_fails)
+if new_fails:
+    print("  New failures vs baseline:")
+    for item in new_fails:
+        print(f"    + {item}")
+if resolved_fails:
+    print("  Resolved failures vs baseline:")
+    for item in resolved_fails:
+        print(f"    - {item}")
+if not new_fails and not resolved_fails:
+    print("  Failure set unchanged vs baseline.")
+PYEOF
+}
+
 # =============================================================================
 # MAIN
 # =============================================================================
@@ -1672,17 +1934,23 @@ main() {
     # Safety checks before any I/O (populates DEV_SAFE[])
     check_device_safety
 
-    # Scheduler advisor (runs regardless of mode — info only for health/dry-run)
-    advise_schedulers
+    # Advisory-only scheduler check before confirmation/dry-run exit
+    if $DRY_RUN || [[ "$MODE" == "health" ]]; then
+        advise_schedulers false
+    fi
 
     # Print estimated runtime and abort if --dry-run
     print_runtime_estimate
     interactive_confirm_run
 
+    # Apply scheduler recommendations only after confirmation and only on safe non-health runs
+    if [[ "$MODE" != "health" ]]; then
+        advise_schedulers true
+    fi
+
     local runtime
     case "$MODE" in
         quick)  runtime="$RUNTIME_SHORT" ;;
-        stress) runtime="$RUNTIME_STRESS" ;;
         *)      runtime="$RUNTIME_FULL" ;;
     esac
 
@@ -1719,7 +1987,7 @@ main() {
         test_filesystem "$dev"
 
         if [[ "$MODE" == "stress" ]]; then
-            test_stress "$dev" "$runtime"
+            test_stress "$dev" "$RUNTIME_STRESS"
         fi
 
         write_device_report "$dev"
@@ -1745,6 +2013,10 @@ main() {
         emit_json > /dev/null 2>&1 || true
         cp "$LOG_DIR/disktest_results.json" "$baseline" 2>/dev/null || true
         log "Baseline saved: $baseline"
+    fi
+
+    if [[ -n "$BASELINE_FILE" ]]; then
+        compare_baseline "$BASELINE_FILE"
     fi
 
     print_summary

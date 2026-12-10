@@ -89,7 +89,8 @@ current_policy() {
 
 boot_cmdline_has_arg() {
     local arg="$1"
-    grep -Fqw -- "${arg}" /proc/cmdline 2>/dev/null
+    [[ -r /proc/cmdline ]] || return 1
+    tr ' \t' '\n' < /proc/cmdline | grep -Fxq -- "${arg}"
 }
 
 is_aer_blocking_arg() {
@@ -127,8 +128,15 @@ boot_cmdline_policy_summary() {
     if ((${#present[@]} == 0)); then
         echo "none"
     else
-        local IFS=', '
-        echo "${present[*]}"
+        local joined=""
+        local i
+        for i in "${!present[@]}"; do
+            if (( i > 0 )); then
+                joined+=", "
+            fi
+            joined+="${present[$i]}"
+        done
+        echo "${joined}"
     fi
 }
 

@@ -28,7 +28,7 @@
 #                 (implies --yes; use only if you know what you're doing)
 # =============================================================================
 
-set -euo pipefail
+set -Eeuo pipefail
 
 # =============================================================================
 # Argument parsing — flags must come before the command
@@ -36,12 +36,14 @@ set -euo pipefail
 
 NON_INTERACTIVE=false
 FORCE_5090=false
+SHOW_HELP=false
 
-while [[ "${1:-}" == --* ]]; do
+while [[ "${1:-}" == -* ]]; do
     case "$1" in
         --yes)         NON_INTERACTIVE=true ;;
         --force-5090)  NON_INTERACTIVE=true; FORCE_5090=true ;;
-        *) echo "Unknown flag: $1"; exit 1 ;;
+        -h|--help)     SHOW_HELP=true ;;
+        *) echo "Unknown flag: $1" >&2; exit 1 ;;
     esac
     shift
 done
@@ -81,12 +83,48 @@ declare -A DRIVER_SHA256=(
 RED='\033[0;31m'; YELLOW='\033[1;33m'; GREEN='\033[0;32m'
 CYAN='\033[0;36m'; BOLD='\033[1m'; RESET='\033[0m'
 
-info()    { echo -e "${CYAN}[INFO]${RESET}  $*" | tee -a "$LOG_FILE"; }
-success() { echo -e "${GREEN}[OK]${RESET}    $*" | tee -a "$LOG_FILE"; }
-warn()    { echo -e "${YELLOW}[WARN]${RESET}  $*" | tee -a "$LOG_FILE"; }
-error()   { echo -e "${RED}[ERROR]${RESET} $*" | tee -a "$LOG_FILE"; }
-die()     { error "$*"; exit 1; }
-header()  { echo -e "\n${BOLD}${CYAN}=== $* ===${RESET}\n" | tee -a "$LOG_FILE"; }
+LOG_WRITABLE=false
+INSTALL_STARTED=false
+ROLLBACK_IN_PROGRESS=false
+
+init_logging() {
+    local log_dir
+    log_dir="$(dirname "$LOG_FILE")"
+    if [[ -w "$LOG_FILE" ]] || { [[ ! -e "$LOG_FILE" ]] && { [[ -w "$log_dir" ]] || mkdir -p "$log_dir" 2>/dev/null; } && [[ -w "$log_dir" ]]; }; then
+        if echo "=== $(date -u) ===" >> "$LOG_FILE" 2>/dev/null; then
+            LOG_WRITABLE=true
+        fi
+    fi
+}
+
+log_line() {
+    if [[ "$LOG_WRITABLE" == true ]]; then
+        echo -e "$1" | tee -a "$LOG_FILE"
+    else
+        echo -e "$1"
+    fi
+}
+
+pipe_log() {
+    if [[ "$LOG_WRITABLE" == true ]]; then
+        tee -a "$LOG_FILE"
+    else
+        cat
+    fi
+}
+
+info()    { log_line "${CYAN}[INFO]${RESET}  $*"; }
+success() { log_line "${GREEN}[OK]${RESET}    $*"; }
+warn()    { log_line "${YELLOW}[WARN]${RESET}  $*"; }
+error()   { log_line "${RED}[ERROR]${RESET} $*"; }
+die()     {
+    error "$*"
+    if [[ "${INSTALL_STARTED:-false}" == true && "${ROLLBACK_IN_PROGRESS:-false}" != true ]]; then
+        on_install_failure
+    fi
+    exit 1
+}
+header()  { log_line "\n${BOLD}${CYAN}=== $* ===${RESET}\n"; }
 
 # confirm_or_abort <prompt> [abort_in_non_interactive]
 # In interactive mode: prompts user for y/N.
@@ -115,7 +153,9 @@ reboot_or_note() {
         warn "Non-interactive: skipping reboot prompt. Reboot the system to activate changes."
     else
         read -rp "Reboot now? [y/N] " _confirm
-        [[ "${_confirm,,}" == "y" ]] && reboot
+        if [[ "${_confirm,,}" == "y" ]]; then
+            reboot
+        fi
     fi
 }
 
@@ -148,7 +188,7 @@ check_dependencies() {
         warn "Missing packages: ${missing_pkgs[*]:-none}"
         info "Installing missing packages..."
         apt-get update -qq
-        apt-get install -y build-essential dkms wget git "${missing_pkgs[@]}" 2>&1 | tee -a "$LOG_FILE"
+        apt-get install -y build-essential dkms wget git "${missing_pkgs[@]}" 2>&1 | pipe_log
     fi
 
     # Verify kernel headers installed correctly
@@ -231,9 +271,15 @@ check_bios_requirements() {
     fi
 
     # Check Large BAR on first GPU
-    FIRST_GPU_PCI=$(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null | head -1 | sed 's/^0000://')
+    FIRST_GPU_PCI=$(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null | head -1 | sed -E 's/^0000([0-9a-fA-F]{4}:)/\1/')
     if [[ -n "$FIRST_GPU_PCI" ]]; then
-        BAR1_SIZE=$(lspci -vvv -s "$FIRST_GPU_PCI" 2>/dev/null | grep -i "Memory.*prefetchable" | awk '{print $NF}' | grep -v "^\[" | head -1 || echo "unknown")
+        local bar1_sizes
+        bar1_sizes=$(lspci -vvv -s "$FIRST_GPU_PCI" 2>/dev/null | grep -i "Memory.*prefetchable" | grep -oE '\[size=[^]]+\]' | sed -E 's/^\[size=(.*)\]$/\1/' || true)
+        BAR1_SIZE=$(printf '%s\n' "$bar1_sizes" | grep -E 'G$' | head -1 || true)
+        if [[ -z "$BAR1_SIZE" ]]; then
+            BAR1_SIZE=$(printf '%s\n' "$bar1_sizes" | head -1 || true)
+        fi
+        BAR1_SIZE="${BAR1_SIZE:-unknown}"
         if [[ "$BAR1_SIZE" == *"G"* ]]; then
             success "Large BAR detected on $FIRST_GPU_PCI: $BAR1_SIZE"
         else
@@ -334,7 +380,7 @@ verify_driver_checksum() {
 
     # Primary: use the .run file's own self-check (always available)
     info "Running built-in archive integrity check..."
-    if ! bash "$run_file" --check-archive 2>&1 | tee -a "$LOG_FILE"; then
+    if ! bash "$run_file" --check 2>&1 | pipe_log; then
         error "Built-in archive check failed — file may be corrupt or truncated."
         return 1
     fi
@@ -369,18 +415,22 @@ install_userspace_driver() {
     info "This installs CUDA libraries, nvidia-smi, etc. but keeps stock kernel modules for now."
 
     # Remove DKMS nvidia if present to avoid conflicts
-    if dkms status 2>/dev/null | grep -q "^nvidia"; then
-        warn "Removing existing DKMS nvidia module..."
-        local existing_ver
-        existing_ver=$(dkms status 2>/dev/null | grep "^nvidia" | head -1 | awk -F'[,/ ]' '{print $2}')
-        dkms remove "nvidia/${existing_ver}" --all 2>/dev/null || true
+    local existing_dkms
+    existing_dkms=$(dkms status 2>/dev/null | grep "^nvidia" | awk -F'[,/ ]+' '{print $1"/"$2}' | sort -u || true)
+    if [[ -n "$existing_dkms" ]]; then
+        warn "Removing existing DKMS nvidia module(s)..."
+        while IFS= read -r entry; do
+            [[ -n "$entry" ]] || continue
+            info "Removing DKMS module ${entry}..."
+            dkms remove "${entry}" --all 2>/dev/null || true
+        done <<< "$existing_dkms"
     fi
 
     "${BUILD_DIR}/NVIDIA-Linux-x86_64-${DRIVER_VERSION}.run" \
         --no-kernel-modules \
         --silent \
         --accept-license \
-        2>&1 | tee -a "$LOG_FILE" \
+        2>&1 | pipe_log \
         || die "Userspace driver installation failed."
 
     success "Userspace driver ${DRIVER_VERSION} installed"
@@ -397,13 +447,13 @@ build_p2p_kernel_modules() {
 
     info "Cloning branch ${BRANCH} ..."
     git clone --depth=1 --branch "$BRANCH" "$REPO_URL" "$repo_dir" \
-        2>&1 | tee -a "$LOG_FILE" \
+        2>&1 | pipe_log \
         || die "Git clone failed. Check network or branch name."
 
     info "Building kernel modules (this takes a few minutes)..."
     pushd "$repo_dir" > /dev/null
         make modules -j"$(nproc)" \
-            2>&1 | tee -a "$LOG_FILE" \
+            2>&1 | pipe_log \
             || die "Build failed. Check kernel headers are installed."
     popd > /dev/null
 
@@ -418,20 +468,21 @@ install_p2p_kernel_modules() {
     # Unload existing modules (best effort - display server may hold some)
     info "Unloading existing NVIDIA kernel modules..."
     for mod in nvidia-drm nvidia-modeset nvidia-uvm nvidia; do
-        if lsmod | grep -q "^${mod} "; then
-            rmmod "$mod" 2>/dev/null || warn "Could not unload ${mod} (may be in use)"
+        local mod_norm="${mod//-/_}"
+        if lsmod | grep -q "^${mod_norm} "; then
+            rmmod "$mod_norm" 2>/dev/null || warn "Could not unload ${mod} (may be in use)"
         fi
     done
 
     # Install via the repo's install.sh if present, otherwise make modules_install
     if [[ -f "install.sh" ]]; then
         info "Running repo install.sh..."
-        bash install.sh 2>&1 | tee -a "$LOG_FILE" \
+        bash install.sh 2>&1 | pipe_log \
             || die "install.sh failed"
     else
         info "Running make modules_install..."
         make modules_install -j"$(nproc)" \
-            2>&1 | tee -a "$LOG_FILE" \
+            2>&1 | pipe_log \
             || die "modules_install failed"
     fi
 
@@ -492,8 +543,9 @@ uninstall_p2p_driver() {
     # Unload P2P modules
     info "Unloading P2P kernel modules..."
     for mod in nvidia-drm nvidia-modeset nvidia-uvm nvidia; do
-        if lsmod | grep -q "^${mod} "; then
-            rmmod "$mod" 2>/dev/null || warn "Could not unload ${mod}"
+        local mod_norm="${mod//-/_}"
+        if lsmod | grep -q "^${mod_norm} "; then
+            rmmod "$mod_norm" 2>/dev/null || warn "Could not unload ${mod}"
         fi
     done
 
@@ -501,7 +553,11 @@ uninstall_p2p_driver() {
     if [[ -d "$BACKUP_DIR" ]] && ls "${BACKUP_DIR}"/*.ko* &>/dev/null 2>&1; then
         info "Restoring backed up kernel modules..."
         local module_dst
-        module_dst=$(find /lib/modules/"${kernel_ver}" -name "nvidia.ko*" -exec dirname {} \; 2>/dev/null | head -1 || echo "/lib/modules/${kernel_ver}/kernel/drivers/video")
+        module_dst=$(find /lib/modules/"${kernel_ver}" -name "nvidia.ko*" -exec dirname {} \; 2>/dev/null | head -1 || true)
+        if [[ -z "$module_dst" ]]; then
+            module_dst="/lib/modules/${kernel_ver}/kernel/drivers/video"
+        fi
+        mkdir -p "$module_dst"
 
         for ko in "${BACKUP_DIR}"/*.ko*; do
             cp "$ko" "${module_dst}/" 2>/dev/null && info "Restored: $(basename "$ko")" || warn "Could not restore: $(basename "$ko")"
@@ -529,7 +585,7 @@ uninstall_p2p_driver() {
     driver_version=$(grep "^VERSION=" "$STATE_FILE" 2>/dev/null | cut -d= -f2 || echo "")
     dkms_src=$(grep "^DKMS_SRC=" "$STATE_FILE" 2>/dev/null | cut -d= -f2 || echo "")
 
-    if [[ -n "$driver_version" ]] && dkms status 2>/dev/null | grep -q "${dkms_name}/${driver_version}"; then
+    if [[ -n "$driver_version" ]] && dkms status 2>/dev/null | grep -Eq "^${dkms_name}[/, ]+${driver_version}([,: ]|$)"; then
         info "Removing DKMS registration for ${dkms_name}/${driver_version}..."
         dkms remove "${dkms_name}/${driver_version}" --all 2>/dev/null \
             && success "DKMS entry removed" \
@@ -575,7 +631,8 @@ check_status() {
     echo ""
     header "Kernel modules in use"
     for mod in "${NVIDIA_MODULES[@]}"; do
-        if lsmod | grep -q "^${mod} "; then
+        local mod_norm="${mod//-/_}"
+        if lsmod | grep -q "^${mod_norm} "; then
             success "  ${mod}: loaded"
         else
             warn "  ${mod}: NOT loaded"
@@ -588,10 +645,10 @@ run_p2p_verify() {
 
     # Quick check - does nvidia-smi show P2P capable?
     info "Checking P2P topology..."
-    if nvidia-smi topo -p2p p 2>/dev/null | grep -q "OK\|SYS\|NODE\|PHB\|PXB"; then
-        local p2p_rows
-        p2p_rows=$(nvidia-smi topo -p2p p 2>/dev/null | grep -v "^$\|Legend\|X =\|SYS\|NODE\|PHB\|PXB\|PIX\|NV" | wc -l)
-        if nvidia-smi topo -p2p p 2>/dev/null | grep -q "OK"; then
+    local p2p_topo
+    p2p_topo=$(nvidia-smi topo -p2p p 2>/dev/null || true)
+    if grep -qE "OK|SYS|NODE|PHB|PXB" <<< "$p2p_topo"; then
+        if grep -qw "OK" <<< "$p2p_topo"; then
             success "P2P is showing as available between some GPU pairs"
         else
             warn "P2P topology shows no OK pairs — patch may not be active or BIOS settings need checking"
@@ -599,13 +656,15 @@ run_p2p_verify() {
     fi
 
     # Try to build and run p2pBandwidthLatencyTest if CUDA samples are available
-    local cuda_samples_dir
-    cuda_samples_dir=$(find /usr/local -name "p2pBandwidthLatencyTest" 2>/dev/null | head -1 || \
-                       find /root -name "p2pBandwidthLatencyTest" 2>/dev/null | head -1 || echo "")
+    local cuda_samples_dir=""
+    cuda_samples_dir=$(find /usr/local -name "p2pBandwidthLatencyTest" -type f -executable 2>/dev/null | head -1 || true)
+    if [[ -z "$cuda_samples_dir" && -d /root ]]; then
+        cuda_samples_dir=$(find /root -name "p2pBandwidthLatencyTest" -type f -executable 2>/dev/null | head -1 || true)
+    fi
 
     if [[ -n "$cuda_samples_dir" ]]; then
         info "Found p2pBandwidthLatencyTest, running..."
-        "$cuda_samples_dir" 2>&1 | tee -a "$LOG_FILE" || warn "P2P bandwidth test failed"
+        "$cuda_samples_dir" 2>&1 | pipe_log || warn "P2P bandwidth test failed"
     else
         warn "p2pBandwidthLatencyTest not found."
         info "To build it:"
@@ -617,7 +676,7 @@ run_p2p_verify() {
     # Quick Python NCCL test if torch is available
     if python3 -c "import torch; assert torch.cuda.device_count() >= 2" &>/dev/null 2>&1; then
         info "Running quick PyTorch P2P check..."
-        python3 - <<'PYEOF' 2>&1 | tee -a "$LOG_FILE"
+        python3 - <<'PYEOF' 2>&1 | pipe_log
 import torch
 n = torch.cuda.device_count()
 print(f"GPU count: {n}")
@@ -636,18 +695,27 @@ PYEOF
 # =============================================================================
 
 on_install_failure() {
+    if [[ "${ROLLBACK_IN_PROGRESS:-false}" == true ]]; then
+        exit 1
+    fi
+    ROLLBACK_IN_PROGRESS=true
+    trap - ERR
+
     error "Install failed — attempting rollback..."
 
     for mod in nvidia-drm nvidia-modeset nvidia-uvm nvidia; do
-        rmmod "$mod" 2>/dev/null || true
+        rmmod "${mod//-/_}" 2>/dev/null || true
     done
 
     local kernel_ver
     kernel_ver=$(uname -r)
     if [[ -d "$BACKUP_DIR" ]] && ls "${BACKUP_DIR}"/*.ko* &>/dev/null 2>&1; then
         local module_dst
-        module_dst=$(find /lib/modules/"${kernel_ver}" -name "nvidia.ko*" -exec dirname {} \; 2>/dev/null | head -1 \
-                     || echo "/lib/modules/${kernel_ver}/kernel/drivers/video")
+        module_dst=$(find /lib/modules/"${kernel_ver}" -name "nvidia.ko*" -exec dirname {} \; 2>/dev/null | head -1 || true)
+        if [[ -z "$module_dst" ]]; then
+            module_dst="/lib/modules/${kernel_ver}/kernel/drivers/video"
+        fi
+        mkdir -p "$module_dst"
         for ko in "${BACKUP_DIR}"/*.ko*; do
             cp "$ko" "${module_dst}/" 2>/dev/null && warn "Restored: $(basename "$ko")" || true
         done
@@ -660,7 +728,7 @@ on_install_failure() {
 
     rm -f "$STATE_FILE"
 
-    if dkms status 2>/dev/null | grep -q "nvidia-p2p"; then
+    if [[ -n "${DRIVER_VERSION:-}" ]] && dkms status 2>/dev/null | grep -q "nvidia-p2p"; then
         dkms remove "nvidia-p2p/${DRIVER_VERSION}" --all 2>/dev/null || true
     fi
 
@@ -679,7 +747,7 @@ register_dkms() {
     local dkms_src="/usr/src/${dkms_name}-${DRIVER_VERSION}"
 
     # Remove any previous registration
-    if dkms status 2>/dev/null | grep -q "${dkms_name}/${DRIVER_VERSION}"; then
+    if dkms status 2>/dev/null | grep -Eq "^${dkms_name}[/, ]+${DRIVER_VERSION}([,: ]|$)"; then
         info "Removing previous DKMS registration..."
         dkms remove "${dkms_name}/${DRIVER_VERSION}" --all 2>/dev/null || true
     fi
@@ -692,27 +760,27 @@ register_dkms() {
 PACKAGE_NAME="${dkms_name}"
 PACKAGE_VERSION="${DRIVER_VERSION}"
 BUILT_MODULE_NAME[0]="nvidia"
-BUILT_MODULE_LOCATION[0]="kernel-open/nvidia/"
+BUILT_MODULE_LOCATION[0]="kernel-open/"
 DEST_MODULE_LOCATION[0]="/kernel/drivers/video/"
 BUILT_MODULE_NAME[1]="nvidia-modeset"
-BUILT_MODULE_LOCATION[1]="kernel-open/nvidia-modeset/"
+BUILT_MODULE_LOCATION[1]="kernel-open/"
 DEST_MODULE_LOCATION[1]="/kernel/drivers/video/"
 BUILT_MODULE_NAME[2]="nvidia-drm"
-BUILT_MODULE_LOCATION[2]="kernel-open/nvidia-drm/"
+BUILT_MODULE_LOCATION[2]="kernel-open/"
 DEST_MODULE_LOCATION[2]="/kernel/drivers/video/"
 BUILT_MODULE_NAME[3]="nvidia-uvm"
-BUILT_MODULE_LOCATION[3]="kernel-open/nvidia-uvm/"
+BUILT_MODULE_LOCATION[3]="kernel-open/"
 DEST_MODULE_LOCATION[3]="/kernel/drivers/video/"
-MAKE="make modules -j\$(nproc)"
+MAKE="make modules -j\$(nproc) KERNEL_UNAME=\${kernelver}"
 CLEAN="make clean"
 AUTOINSTALL="yes"
 EOF
 
-    dkms add "${dkms_name}/${DRIVER_VERSION}" 2>&1 | tee -a "$LOG_FILE" \
+    dkms add "${dkms_name}/${DRIVER_VERSION}" 2>&1 | pipe_log \
         || die "DKMS add failed"
-    dkms build "${dkms_name}/${DRIVER_VERSION}" 2>&1 | tee -a "$LOG_FILE" \
+    dkms build "${dkms_name}/${DRIVER_VERSION}" 2>&1 | pipe_log \
         || die "DKMS build failed"
-    dkms install "${dkms_name}/${DRIVER_VERSION}" 2>&1 | tee -a "$LOG_FILE" \
+    dkms install "${dkms_name}/${DRIVER_VERSION}" 2>&1 | pipe_log \
         || die "DKMS install failed"
 
     echo "DKMS_NAME=${dkms_name}" >> "$STATE_FILE"
@@ -745,17 +813,19 @@ check_kernel_staleness() {
     if [[ "$installed_kernel" != "$current_kernel" ]]; then
         warn "Kernel mismatch detected!"
 
-        if dkms status 2>/dev/null | grep "${dkms_name}/${driver_version}" | grep -q "${current_kernel}.*installed"; then
+        if dkms status 2>/dev/null | grep -E "^${dkms_name}[/, ]+${driver_version}([,: ]|$)" | grep -q "${current_kernel}.*installed"; then
             success "DKMS already rebuilt modules for ${current_kernel} — you're good."
+            sed -i "s/^KERNEL=.*/KERNEL=${current_kernel}/" "$STATE_FILE"
         else
             warn "DKMS has NOT rebuilt for ${current_kernel} yet. Attempting rebuild now..."
-            dkms build "${dkms_name}/${driver_version}" -k "${current_kernel}" 2>&1 | tee -a "$LOG_FILE" \
-                && dkms install "${dkms_name}/${driver_version}" -k "${current_kernel}" 2>&1 | tee -a "$LOG_FILE" \
-                && success "DKMS rebuild successful. Reboot to activate." \
-                || error "DKMS rebuild failed. Check ${LOG_FILE}. You may need to re-run install."
+            if dkms build "${dkms_name}/${driver_version}" -k "${current_kernel}" 2>&1 | pipe_log \
+                && dkms install "${dkms_name}/${driver_version}" -k "${current_kernel}" 2>&1 | pipe_log; then
+                success "DKMS rebuild successful. Reboot to activate."
+                sed -i "s/^KERNEL=.*/KERNEL=${current_kernel}/" "$STATE_FILE"
+            else
+                error "DKMS rebuild failed. Check ${LOG_FILE}. You may need to re-run install."
+            fi
         fi
-
-        sed -i "s/^KERNEL=.*/KERNEL=${current_kernel}/" "$STATE_FILE"
     else
         success "Kernel matches — modules are current (${current_kernel})"
     fi
@@ -763,7 +833,8 @@ check_kernel_staleness() {
     echo ""
     local all_loaded=true
     for mod in "${NVIDIA_MODULES[@]}"; do
-        if lsmod | grep -q "^${mod} "; then
+        local mod_norm="${mod//-/_}"
+        if lsmod | grep -q "^${mod_norm} "; then
             success "Module loaded: ${mod}"
         else
             warn "Module NOT loaded: ${mod}"
@@ -774,9 +845,15 @@ check_kernel_staleness() {
 
     echo ""
     info "DKMS status:"
-    dkms status 2>/dev/null | grep -E "${dkms_name}|nvidia" | while read -r line; do
-        info "  $line"
-    done
+    local dkms_lines
+    dkms_lines=$(dkms status 2>/dev/null | grep -E "${dkms_name}|nvidia" || true)
+    if [[ -n "$dkms_lines" ]]; then
+        while IFS= read -r line; do
+            info "  $line"
+        done <<< "$dkms_lines"
+    else
+        info "  (none)"
+    fi
 }
 
 post_install_summary() {
@@ -840,12 +917,50 @@ usage() {
     echo ""
 }
 
-mkdir -p "$(dirname "$LOG_FILE")"
-echo "=== $(date -u) ===" >> "$LOG_FILE"
+print_sha256() {
+    # Helper: compute SHA256 of a .run file so you can update DRIVER_SHA256 in the script
+    local target_file="${1:-}"
+    local driver_ver=""
+    if [[ -z "$target_file" ]]; then
+        # Default to the file we'd download for the detected/default version
+        driver_ver="$DRIVER_VERSION_4090"
+        target_file="${BUILD_DIR}/NVIDIA-Linux-x86_64-${driver_ver}.run"
+    else
+        local base
+        base="$(basename "$target_file")"
+        if [[ "$base" =~ NVIDIA-Linux-x86_64-([0-9]+\.[0-9]+(\.[0-9]+)?)\.run ]]; then
+            driver_ver="${BASH_REMATCH[1]}"
+        else
+            driver_ver="${DRIVER_VERSION:-$DRIVER_VERSION_4090}"
+        fi
+    fi
+    if [[ ! -f "$target_file" ]]; then
+        die "File not found: ${target_file}. Download it first with: install (which caches it in ${BUILD_DIR})"
+    fi
+    local sha
+    sha=$(sha256sum "$target_file" | awk '{print $1}')
+    echo ""
+    echo "File    : ${target_file}"
+    echo "SHA256  : ${sha}"
+    echo ""
+    echo "To update this script, set:"
+    echo "  DRIVER_SHA256[\"${driver_ver}\"]=\"${sha}\""
+    echo ""
+}
+
+if [[ "$SHOW_HELP" == true ]]; then
+    usage
+    exit 0
+fi
 
 case "${1:-}" in
+    -h|--help|help)
+        usage
+        exit 0
+        ;;
     install)
         check_root
+        init_logging
         check_dependencies
         detect_gpu
         check_bios_requirements
@@ -863,43 +978,31 @@ case "${1:-}" in
         register_dkms
         pin_driver_version
 
+        INSTALL_STARTED=false
         trap - ERR  # Clear trap on success
         post_install_summary
         ;;
     uninstall)
         check_root
+        init_logging
         uninstall_p2p_driver
         ;;
     status)
+        init_logging
         check_status
         ;;
     verify)
+        init_logging
         run_p2p_verify
         ;;
     check)
         check_root
+        init_logging
         check_kernel_staleness
         ;;
     print-sha256)
-        # Helper: compute SHA256 of a .run file so you can update DRIVER_SHA256 in the script
-        local target_file="${2:-}"
-        if [[ -z "$target_file" ]]; then
-            # Default to the file we'd download for the detected/default version
-            DRIVER_VERSION="$DRIVER_VERSION_4090"
-            target_file="${BUILD_DIR}/NVIDIA-Linux-x86_64-${DRIVER_VERSION}.run"
-        fi
-        if [[ ! -f "$target_file" ]]; then
-            die "File not found: ${target_file}. Download it first with: install (which caches it in ${BUILD_DIR})"
-        fi
-        local sha
-        sha=$(sha256sum "$target_file" | awk '{print $1}')
-        echo ""
-        echo "File    : ${target_file}"
-        echo "SHA256  : ${sha}"
-        echo ""
-        echo "To update this script, set:"
-        echo "  DRIVER_SHA256[\"${DRIVER_VERSION}\"]=\"${sha}\""
-        echo ""
+        init_logging
+        print_sha256 "${2:-}"
         ;;
     *)
         usage

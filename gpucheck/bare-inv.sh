@@ -42,7 +42,16 @@ get_class(){ case "$(cat "/sys/bus/pci/devices/$1/class" 2>/dev/null || echo "")
   0x030000) echo "VGA";; 0x030200) echo "3D";; *) echo "?";; esac; }
 get_ids(){ echo "$(cat "/sys/bus/pci/devices/$1/vendor" 2>/dev/null || echo "")/$(cat "/sys/bus/pci/devices/$1/device" 2>/dev/null || echo "")"; }
 
-cpu_to_node(){ local cpu="$1"; local p="/sys/devices/system/cpu/cpu${cpu}"; local n; n="$(readlink -f "$p"/node* 2>/dev/null || true)"; [[ -n "$n" ]] && basename "$n" | sed 's/^node//' || echo "-1"; }
+cpu_to_node(){
+  local cpu="$1" p="/sys/devices/system/cpu/cpu${cpu}" n resolved
+  for n in "$p"/node*; do
+    [[ -e "$n" ]] || continue
+    resolved="$(readlink -e "$n" 2>/dev/null || echo "$n")"
+    basename "$resolved" | sed 's/^node//'
+    return
+  done
+  echo "-1"
+}
 get_numa(){
   local addr="$1" n
   n="$(cat "/sys/bus/pci/devices/$addr/numa_node" 2>/dev/null || echo "-1")"
@@ -75,35 +84,35 @@ read_link_sysfs(){
   ms="$(normalize_speed "$(extract_gts "Speed $(read_attr "$dev/max_link_speed")")")"
   [[ -n "$cs" ]] && cg="$(speed_to_gen "$cs")" && sp="$cs"
   [[ -n "$ms" ]] && mg="$(speed_to_gen "$ms")"
-  echo "${cg} ${cw} ${mg} ${mw} ${sp}"
+  printf '%s\t%s\t%s\t%s\t%s\n' "${cg:-?}" "${cw:-?}" "${mg:-?}" "${mw:-?}" "${sp:-?}"
 }
 read_link_lspci(){
-  local addr="$1" vv cap sta cw mw cg mg sp
+  local addr="$1" vv cap sta cw="" mw="" cg="" mg="" sp=""
   vv="$(lspci -s "$addr" -vv 2>/dev/null || true)"
   sta="$(grep -m1 -E "LnkSta:.*Speed[[:space:]]*[0-9.]*[[:space:]]*GT/s,.*Width x[0-9]+" <<<"$vv" || true)"
   cap="$(grep -m1 -E "LnkCap:.*Speed[[:space:]]*[0-9.]*[[:space:]]*GT/s,.*Width x[0-9]+" <<<"$vv" || true)"
   [[ -n "$sta" ]] && { sp="$(normalize_speed "$(extract_gts "$sta")")"; cw="$(sed -n 's/.*Width x\([0-9]\+\).*/\1/p' <<<"$sta")"; cg="$(speed_to_gen "$sp")"; }
   [[ -n "$cap" ]] && { mw="$(sed -n 's/.*Width x\([0-9]\+\).*/\1/p' <<<"$cap")"; local cps; cps="$(normalize_speed "$(extract_gts "$cap")")"; mg="$(speed_to_gen "$cps")"; }
-  echo "${cg:-} ${cw:-} ${mg:-} ${mw:-} ${sp:-}"
+  printf '%s\t%s\t%s\t%s\t%s\n' "${cg:-?}" "${cw:-?}" "${mg:-?}" "${mw:-?}" "${sp:-?}"
 }
-link_ok(){ local cg="$1" cw="$2" sp="$5"; [[ -n "$cg" || -n "$cw" || -n "$sp" ]] && [[ "$sp" != "0 GT/s" ]]; }
+link_ok(){ local cg="$1" cw="$2" sp="$5"; [[ ( "$cg" != "?" && -n "$cg" ) || ( "$cw" != "?" && -n "$cw" ) || ( "$sp" != "?" && -n "$sp" ) ]] && [[ "$sp" != "0 GT/s" ]]; }
 
 get_link_info(){
   local addr="$1" path p cg cw mg mw sp
-  path="$(readlink -f "/sys/bus/pci/devices/$addr")" || { echo "? ? ? ? ?"; return; }
+  path="$(readlink -f "/sys/bus/pci/devices/$addr")" || { printf '?\t?\t?\t?\t?\n'; return; }
   while :; do
     p="$(basename "$path")"
     if [[ "$p" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
-      read -r cg cw mg mw sp <<<"$(read_link_sysfs "$p")"
-      if link_ok "$cg" "$cw" "$mg" "$mw" "$sp"; then echo "${cg:-?} ${cw:-?} ${mg:-?} ${mw:-?} ${sp:-?}"; return; fi
-      read -r cg cw mg mw sp <<<"$(read_link_lspci "$p")"
-      if link_ok "$cg" "$cw" "$mg" "$mw" "$sp"; then echo "${cg:-?} ${cw:-?} ${mg:-?} ${mw:-?} ${sp:-?}"; return; fi
+      IFS=$'\t' read -r cg cw mg mw sp <<<"$(read_link_sysfs "$p")"
+      if link_ok "$cg" "$cw" "$mg" "$mw" "$sp"; then printf '%s\t%s\t%s\t%s\t%s\n' "${cg:-?}" "${cw:-?}" "${mg:-?}" "${mw:-?}" "${sp:-?}"; return; fi
+      IFS=$'\t' read -r cg cw mg mw sp <<<"$(read_link_lspci "$p")"
+      if link_ok "$cg" "$cw" "$mg" "$mw" "$sp"; then printf '%s\t%s\t%s\t%s\t%s\n' "${cg:-?}" "${cw:-?}" "${mg:-?}" "${mw:-?}" "${sp:-?}"; return; fi
     fi
     local next; next="$(readlink -f "$path/..")" || break
     [[ "$next" == "$path" ]] && break
     path="$next"
   done
-  echo "? ? ? ? ?"
+  printf '?\t?\t?\t?\t?\n'
 }
 
 # --- Physical Slot fallback ---
@@ -137,16 +146,17 @@ format_slim_pair_label(){
 }
 
 get_slim_pair_for_root(){
-  local bdf="$1" root_seg
-  root_seg="${bdf#????:}"
+  local bdf="$1" dom root_seg
+  dom="${bdf%%:*}"
+  root_seg="${bdf#*:}"
   root_seg="${root_seg%%:*}"
   local pair_labels=()
   while IFS= read -r group; do
     [[ -n "$group" ]] || continue
     pair_labels+=("$(format_slim_pair_label "$group")")
   done < <(
-    awk -F'|' -v root="$root_seg" '
-    $1 ~ "^0000:" root ":" && $2 ~ /^SLIM/ {
+    awk -F'|' -v dom="$dom" -v root="$root_seg" '
+    $1 ~ "^" dom ":" root ":" && $2 ~ /^SLIM/ {
       group=$2
       sub(/-[^-]+$/, "", group)
       print group
@@ -169,10 +179,14 @@ if have dmidecode; then
   else
       while IFS= read -r line; do
         addr="${line%% *}"; slot="${line#* }"; addr="$(echo "$addr" | tr 'A-Z' 'a-z')"
+        if [[ "$addr" =~ ^0000([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])$ ]]; then
+          addr="${BASH_REMATCH[1]}"
+        elif [[ "$addr" =~ ^ffff:([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])$ ]]; then
+          addr="0000:${BASH_REMATCH[1]}"
+        elif [[ "$addr" =~ ^[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
+          addr="0000:$addr"
+        fi
         if [[ "$addr" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ && -n "$slot" ]]; then
-          if [[ "$addr" =~ ^[0-9a-f]{4}:([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])$ ]]; then
-            addr="0000:${BASH_REMATCH[1]}"
-          fi
           SLOT_BY_UPSTREAM["$addr"]="$slot"
           printf "%s|%s\n" "$addr" "$slot" >> "$slot_file"
           logd "SMBIOS map: $addr -> $slot"
@@ -225,7 +239,7 @@ for addr in "${gpu_addrs[@]}"; do
   model="$(get_model "$addr")"; [[ -z "$model" ]] && model="-"
   class="$(get_class "$addr")"
   ids="$(get_ids "$addr")"
-  read -r cur_gen cur_w max_gen max_w speed_gts <<<"$(get_link_info "$addr")"
+  IFS=$'\t' read -r cur_gen cur_w max_gen max_w speed_gts <<<"$(get_link_info "$addr")"
   numa="$(get_numa "$addr")"
   iommu="$(get_iommu_group "$addr")"
 
@@ -247,7 +261,7 @@ for addr in "${gpu_addrs[@]}"; do
     status="BusLost"
   fi
   if [[ "$cur_w" =~ ^[0-9]+$ && "$max_w" =~ ^[0-9]+$ && "$cur_w" -lt "$max_w" ]]; then degrade="(WIDTH↓)"; status="Degraded"; fi
-  if [[ "$cur_gen" =~ ^Gen([0-9]+)$ && "$max_gen" =~ ^Gen([0-9]+)$ && "${BASH_REMATCH[1]}" -lt "${max_gen#Gen}" ]]; then degrade="${degrade:+$degrade }(GEN↓)"; status="Degraded"; fi
+  if [[ "$cur_gen" =~ ^Gen([0-9]+)$ && "$max_gen" =~ ^Gen([0-9]+)$ && "${cur_gen#Gen}" -lt "${max_gen#Gen}" ]]; then degrade="${degrade:+$degrade }(GEN↓)"; status="Degraded"; fi
 
   # Store as TSV: SLOT, ADDR, MODEL, IDS, CLASS, CUR_GEN, CUR_W, MAX_GEN, MAX_W, SPEED, NUMA, IOMMU, DEGRADE_MARKER, STATUS
   rows+=("$slot"$'\t'"$addr"$'\t'"$(clip "$model" 46)"$'\t'"$ids"$'\t'"$class"$'\t'"${cur_gen:-?}"$'\t'"${cur_w:-?}"$'\t'"${max_gen:-?}"$'\t'"${max_w:-?}"$'\t'"${speed_gts:-?}"$'\t'"${numa:-?}"$'\t'"${iommu:-?}"$'\t'"$degrade"$'\t'"$status")

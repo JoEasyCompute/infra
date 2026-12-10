@@ -78,10 +78,10 @@ install_user_access() {
     auth_tmp="$(mktemp)"
 
     sudo install -d -m 0700 -o "${TARGET_USER}" -g "${TARGET_GROUP}" "${ssh_dir}"
-    if [[ -f "${authorized_keys}" ]]; then
+    if sudo test -f "${authorized_keys}"; then
         sudo cat "${authorized_keys}" > "${auth_tmp}"
     fi
-    if grep -Fxq "${ACCESS_KEY}" "${auth_tmp}"; then
+    if grep -Fxq -- "${ACCESS_KEY}" "${auth_tmp}"; then
         info "SSH authorized key already present in ${authorized_keys}"
     else
         if [[ -s "${auth_tmp}" ]] && ! tail -c 1 "${auth_tmp}" | grep -q '^$'; then
@@ -189,7 +189,9 @@ install_shell_aliases() {
             [[ "${alias_line}" =~ ^alias[[:space:]]+\'([^\']+)\'= ]] || continue
             local alias_name="${BASH_REMATCH[1]}"
             printf "function %s --description 'Repo alias from ~/.aliases'\n" "${alias_name}"
-            printf '    bash -lc '\''source "$HOME/.aliases"; %s'\''\n' "${alias_name}"
+            printf "    bash -lc 'shopt -s expand_aliases\n"
+            printf 'source "$HOME/.aliases"\n'
+            printf "%s \"\$@\"' -- \$argv\n" "${alias_name}"
             printf 'end\n\n'
         done < "${ALIAS_SOURCE}"
     } > "${fish_tmp}"

@@ -117,6 +117,8 @@ if [[ "${ACTION}" == "list-keys" ]]; then
 else
     [[ -n "${TARGET_USER}" ]] || error "--user is required"
     [[ "${TARGET_USER}" != "root" ]] || error "Refusing to manage root via this helper"
+    [[ "${TARGET_USER}" =~ ^[a-z_][a-z0-9_.-]*$ ]] \
+        || error "Invalid user name: ${TARGET_USER} (must match ^[a-z_][a-z0-9_.-]*\$)"
     if [[ -n "${KEY_NAME}" && -n "${KEY_FILE}" ]] || [[ -n "${KEY_NAME}" && -n "${KEY_TEXT}" ]] || [[ -n "${KEY_FILE}" && -n "${KEY_TEXT}" ]]; then
         error "--key-name, --key-file, and --key-text are mutually exclusive"
     fi
@@ -178,14 +180,14 @@ prepare_ssh_key_source() {
         key_path="${BOOTSTRAP_KEY_DIR}/${KEY_NAME}.pub"
         [[ -f "${key_path}" ]] || error "Bootstrap key not found: ${key_path}"
         SSH_KEY_SOURCE_DESC="repo key '${KEY_NAME}'"
-        grep -vE '^[[:space:]]*#' "${key_path}" | sed '/^[[:space:]]*$/d' > "${SSH_KEY_SOURCE_TMP}"
+        sed -E '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "${key_path}" > "${SSH_KEY_SOURCE_TMP}"
     elif [[ -n "${KEY_TEXT}" ]]; then
         SSH_KEY_SOURCE_DESC="pasted key text"
-        printf '%s\n' "${KEY_TEXT}" | grep -vE '^[[:space:]]*#' | sed '/^[[:space:]]*$/d' > "${SSH_KEY_SOURCE_TMP}"
+        printf '%s\n' "${KEY_TEXT}" | sed -E '/^[[:space:]]*#/d; /^[[:space:]]*$/d' > "${SSH_KEY_SOURCE_TMP}"
     elif [[ -n "${KEY_FILE}" ]]; then
         SSH_KEY_SOURCE_DESC="key file '${KEY_FILE}'"
         [[ -f "${KEY_FILE}" ]] || error "SSH key file not found: ${KEY_FILE}"
-        grep -vE '^[[:space:]]*#' "${KEY_FILE}" | sed '/^[[:space:]]*$/d' > "${SSH_KEY_SOURCE_TMP}"
+        sed -E '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "${KEY_FILE}" > "${SSH_KEY_SOURCE_TMP}"
     fi
     [[ -s "${SSH_KEY_SOURCE_TMP}" ]] || error "SSH key source is empty"
 }
@@ -198,13 +200,26 @@ group_for_user() {
     id -gn "${TARGET_USER}" 2>/dev/null || echo "${TARGET_USER}"
 }
 
+sudoers_file_for_user() {
+    local target_uid
+    target_uid="$(id -u "${TARGET_USER}" 2>/dev/null || true)"
+    if [[ -n "${target_uid}" ]]; then
+        printf '/etc/sudoers.d/99-infra-uid-%s\n' "${target_uid}"
+    fi
+}
+
+user_has_passwordless_root_sudo() {
+    sudo -l -U "${TARGET_USER}" 2>/dev/null \
+        | grep -Eq '^[[:space:]]*\((ALL([[:space:]]*:[[:space:]]*ALL)?|root([[:space:]]*:[[:space:]]*(ALL|root))?)\)[[:space:]]+NOPASSWD:[[:space:]]*ALL([[:space:]]|$)'
+}
+
 status_report() {
     local home_dir user_group ssh_dir authorized_keys sudoers_file
     home_dir="$(home_dir_for_user 2>/dev/null || true)"
     user_group="$(group_for_user 2>/dev/null || true)"
     ssh_dir="${home_dir}/.ssh"
     authorized_keys="${ssh_dir}/authorized_keys"
-    sudoers_file="/etc/sudoers.d/99-infra-${TARGET_USER}"
+    sudoers_file="$(sudoers_file_for_user)"
 
     if id -u "${TARGET_USER}" >/dev/null 2>&1; then
         success "User exists: ${TARGET_USER}"
@@ -220,12 +235,12 @@ status_report() {
 
     if [[ -z "${SSH_KEY_SOURCE_TMP}" ]]; then
         warn "No key selector provided; skipping SSH key presence check"
-    elif [[ -n "${home_dir}" && -f "${authorized_keys}" ]]; then
+    elif [[ -n "${home_dir}" ]] && sudo test -f "${authorized_keys}"; then
         local key_count=0 key_missing=0 key
         while IFS= read -r key; do
             [[ -n "${key}" ]] || continue
             key_count=$((key_count + 1))
-            if grep -Fqx "${key}" "${authorized_keys}" 2>/dev/null; then
+            if sudo grep -Fqx -- "${key}" "${authorized_keys}" 2>/dev/null; then
                 continue
             fi
             key_missing=$((key_missing + 1))
@@ -242,10 +257,14 @@ status_report() {
         warn "SSH authorized_keys not present or user home unavailable"
     fi
 
-    if [[ -f "${sudoers_file}" ]]; then
+    if [[ -n "${sudoers_file}" ]] && sudo test -f "${sudoers_file}"; then
         success "Passwordless sudoers drop-in exists: ${sudoers_file}"
-    else
+    elif id -u "${TARGET_USER}" >/dev/null 2>&1 && user_has_passwordless_root_sudo; then
+        success "User has passwordless root sudo (via existing sudoers rule)"
+    elif [[ -n "${sudoers_file}" ]]; then
         warn "Passwordless sudoers drop-in is missing: ${sudoers_file}"
+    else
+        warn "Passwordless sudoers drop-in is missing (user does not exist yet)"
     fi
 }
 
@@ -277,13 +296,16 @@ install_authorized_keys() {
 
     sudo install -d -m 0700 -o "${TARGET_USER}" -g "${user_group}" "${ssh_dir}"
     auth_tmp="$(mktemp)"
-    if [[ -f "${authorized_keys}" ]]; then
-        cat "${authorized_keys}" > "${auth_tmp}"
+    if sudo test -f "${authorized_keys}"; then
+        sudo cat "${authorized_keys}" > "${auth_tmp}"
     fi
 
     while IFS= read -r key; do
         [[ -n "${key}" ]] || continue
-        if ! grep -Fxq "${key}" "${auth_tmp}"; then
+        if ! grep -Fxq -- "${key}" "${auth_tmp}"; then
+            if [[ -s "${auth_tmp}" ]] && ! tail -c 1 "${auth_tmp}" | grep -q '^$'; then
+                printf '\n' >> "${auth_tmp}"
+            fi
             printf '%s\n' "${key}" >> "${auth_tmp}"
             success "Added SSH key for ${TARGET_USER}"
         else
@@ -296,21 +318,26 @@ install_authorized_keys() {
 }
 
 install_passwordless_sudo() {
-    local sudoers_file sudoers_line
-    sudoers_file="/etc/sudoers.d/99-infra-${TARGET_USER}"
+    local target_uid sudoers_file sudoers_line sudoers_tmp
+    target_uid="$(id -u "${TARGET_USER}")" \
+        || error "Unable to resolve UID for ${TARGET_USER}"
+    sudoers_file="/etc/sudoers.d/99-infra-uid-${target_uid}"
     sudoers_line="${TARGET_USER} ALL=(ALL) NOPASSWD:ALL"
 
-    if sudo -l -U "${TARGET_USER}" 2>/dev/null | grep -Eq 'NOPASSWD:[[:space:]]*ALL'; then
+    if user_has_passwordless_root_sudo; then
         success "${TARGET_USER} already has passwordless sudo"
         return
     fi
 
-    printf '%s\n' "${sudoers_line}" | sudo tee "${sudoers_file}" >/dev/null
-    sudo chown root:root "${sudoers_file}"
-    sudo chmod 0440 "${sudoers_file}"
-    sudo visudo -cf "${sudoers_file}" >/dev/null \
-        || error "sudoers validation failed for ${sudoers_file}"
-    success "Added passwordless sudoers drop-in for ${TARGET_USER}"
+    sudoers_tmp="$(mktemp)"
+    printf '%s\n' "${sudoers_line}" > "${sudoers_tmp}"
+    if ! sudo visudo -cf "${sudoers_tmp}" >/dev/null; then
+        rm -f "${sudoers_tmp}"
+        error "sudoers validation failed for ${TARGET_USER}"
+    fi
+    sudo install -m 0440 -o root -g root "${sudoers_tmp}" "${sudoers_file}"
+    rm -f "${sudoers_tmp}"
+    success "Added passwordless sudoers drop-in for ${TARGET_USER}: ${sudoers_file}"
 }
 
 case "${ACTION}" in

@@ -107,8 +107,11 @@ CALLED_BY_PROVISION=false   # set by provision.sh to suppress reboot prompt
 SKIP_NVIDIA_TOOLKIT=false
 SKIP_NOUVEAU_BLACKLIST=false
 RUNPOD_STORAGE_LAYOUT=false
+RUNPOD_STAGED_DOCKER_DIR=""
+ACTIVE_PHASE=""
 
 usage() {
+    local rc="${1:-0}"
     cat <<EOF
 Usage: sudo $0 [OPTIONS]
 
@@ -139,7 +142,7 @@ Examples:
   sudo $0 --skip-nvidia-toolkit --skip-nouveau-blacklist
   sudo $0 --runpod-storage-layout --non-interactive
 EOF
-    exit 0
+    exit "$rc"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -160,8 +163,8 @@ while [[ $# -gt 0 ]]; do
         --skip-nouveau-blacklist) SKIP_NOUVEAU_BLACKLIST=true ;;
         --runpod-storage-layout) RUNPOD_STORAGE_LAYOUT=true ;;
         --called-by-provision) CALLED_BY_PROVISION=true ;;
-        -h|--help) usage ;;
-        *) echo -e "${RED}[ERROR]${RESET} Unknown argument: $1" >&2; usage ;;
+        -h|--help) usage 0 ;;
+        *) echo -e "${RED}[ERROR]${RESET} Unknown argument: $1" >&2; usage 1 ;;
     esac
     shift
 done
@@ -191,7 +194,19 @@ confirm() {
 # -----------------------------------------------------------------------------
 # ERR trap
 # -----------------------------------------------------------------------------
-trap 'error "Script failed at line ${LINENO} — phase=${CURRENT_PHASE} — check ${LOG_FILE}"' ERR
+set -E
+_on_err() {
+    local rc=$? line="$1"
+    if [[ -n "${ACTIVE_PHASE:-}" ]]; then
+        local failed_phase="$ACTIVE_PHASE"
+        ACTIVE_PHASE=""
+        state_set "$failed_phase" "failed"
+        error "Phase ${failed_phase} failed at line ${line} (exit ${rc}) — fix the issue and re-run to resume (check ${LOG_FILE})"
+    else
+        error "Script failed at line ${line} — phase=${CURRENT_PHASE} — check ${LOG_FILE}"
+    fi
+}
+trap '_on_err "${LINENO}"' ERR
 
 # -----------------------------------------------------------------------------
 # Root check & log/state init (must come before any helper calls)
@@ -211,19 +226,9 @@ _rotate_log() {
     [[ -f "$logfile" ]] || return 0
     local delimiter="===== docker-install.sh started"
     local run_count
-    run_count=$(grep -c "^${delimiter}" "$logfile" 2>/dev/null || echo 0)
+    run_count=$(grep -c "^${delimiter}" "$logfile" 2>/dev/null) || run_count=0
     if (( run_count >= LOG_MAX_RUNS )); then
-        # Keep only the last (LOG_MAX_RUNS - 1) runs, then append new run
-        local tmp; tmp=$(mktemp)
-        awk -v delim="$delimiter" -v keep="$((LOG_MAX_RUNS - 1))" '
-            /^===== docker-install\.sh started/ { found++; buf="" }
-            { buf = buf $0 "\n" }
-            END {
-                split(buf, lines, "\n")
-                # Re-scan original to get last (keep) blocks
-            }
-        ' "$logfile" > "$tmp" 2>/dev/null || true
-        # Simpler approach: split on delimiter, keep last N-1 blocks
+        # Split on delimiter and keep only the last (LOG_MAX_RUNS - 1) run blocks
         python3 - "$logfile" "$((LOG_MAX_RUNS - 1))" "$delimiter" <<'PYEOF'
 import sys
 path, keep_str, delim = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -238,7 +243,6 @@ result = delim.join([""] + kept) if kept else ""
 with open(path, "w") as f:
     f.write(result.lstrip("\n"))
 PYEOF
-        rm -f "$tmp"
     fi
 }
 
@@ -293,7 +297,16 @@ phase_healthy() {
     local phase="$1"
     case "$phase" in
         DISK_SETUP)
-            [[ "${RUNPOD_STORAGE_LAYOUT:-false}" != true ]]
+            if [[ "${RUNPOD_STORAGE_LAYOUT:-false}" == true ]]; then
+                mountpoint -q "${DOCKER_MOUNTPOINT}" 2>/dev/null || return 1
+                mountpoint -q "${CONTAINERD_MOUNTPOINT}" 2>/dev/null || return 1
+                _runpod_root_vg 2>/dev/null || return 1
+                local docker_lv="/dev/${RUNPOD_VG}/docker-lv"
+                lvs "$docker_lv" &>/dev/null || return 1
+                _runpod_verify_volume "$docker_lv" true 2>/dev/null
+            else
+                return 0
+            fi
             ;;
         DOCKER_INSTALL)
             command -v docker &>/dev/null && dpkg-query -W docker-ce docker-ce-cli containerd.io &>/dev/null
@@ -317,6 +330,31 @@ phase_healthy() {
     esac
 }
 
+# Exact-field fstab entry removal helpers (never substring-match unrelated entries)
+_remove_fstab_mountpoint() {
+    local target="$1"
+    [[ -f /etc/fstab ]] || return 0
+    local tmp
+    tmp=$(mktemp)
+    awk -v target="$target" '
+        /^[[:space:]]*#/ || NF < 2 || $2 != target { print }
+    ' /etc/fstab > "$tmp"
+    cat "$tmp" > /etc/fstab
+    rm -f "$tmp"
+}
+
+_remove_fstab_source() {
+    local source="$1"
+    [[ -f /etc/fstab ]] || return 0
+    local tmp
+    tmp=$(mktemp)
+    awk -v source="$source" '
+        /^[[:space:]]*#/ || NF < 2 || $1 != source { print }
+    ' /etc/fstab > "$tmp"
+    cat "$tmp" > /etc/fstab
+    rm -f "$tmp"
+}
+
 # --reset-state wipes the state file
 if [[ "$RESET_STATE" == true ]]; then
     rm -f "$STATE_FILE"
@@ -324,6 +362,8 @@ if [[ "$RESET_STATE" == true ]]; then
 fi
 
 # Helper: wrap a phase with state tracking
+# Runs $fn directly (NOT inside `if "$fn"`) so `set -e` remains active
+# throughout every phase function; the ERR trap marks the phase failed on error.
 # Usage: run_phase PHASE_NAME "Description" <function_name>
 run_phase() {
     local phase="$1" desc="$2" fn="$3"
@@ -337,14 +377,11 @@ run_phase() {
     fi
     header "${desc}"
     state_set "$phase" "running"
-    if "$fn"; then
-        state_set "$phase" "complete"
-        _jlog "success" "$phase" "phase complete"
-    else
-        state_set "$phase" "failed"
-        error "Phase ${phase} failed — fix the issue and re-run to resume"
-        exit 1
-    fi
+    ACTIVE_PHASE="$phase"
+    "$fn"
+    ACTIVE_PHASE=""
+    state_set "$phase" "complete"
+    _jlog "success" "$phase" "phase complete"
 }
 
 # -----------------------------------------------------------------------------
@@ -358,11 +395,11 @@ if [[ "$UNINSTALL" == true ]]; then
     warn "All container images, volumes, and data will be DESTROYED."
     confirm "Proceed with full uninstall?" || { info "Aborted."; exit 0; }
 
-    for svc in docker containerd; do
-        if systemctl is-active --quiet "$svc" 2>/dev/null; then
+    for svc in docker.socket docker containerd; do
+        if systemctl is-active --quiet "$svc" 2>/dev/null || systemctl is-enabled --quiet "$svc" 2>/dev/null; then
             info "Stopping ${svc}..."
-            systemctl stop "$svc" || true
-            systemctl disable "$svc" || true
+            systemctl stop "$svc" 2>/dev/null || true
+            systemctl disable "$svc" 2>/dev/null || true
         fi
     done
 
@@ -385,24 +422,49 @@ if [[ "$UNINSTALL" == true ]]; then
     rm -f "${DAEMON_JSON}"
     rm -f /usr/local/lib/docker/cli-plugins/docker-compose
 
-    # Remove bind mounts and their fstab entries
-    info "Removing /var/lib bind mounts..."
-    for tgt in "${DOCKER_MOUNTPOINT}" "${CONTAINERD_MOUNTPOINT}"; do
+    # Remove bind mounts and their fstab entries (unmount containerd BEFORE docker)
+    info "Removing /var/lib mounts..."
+    for tgt in "${CONTAINERD_MOUNTPOINT}" "${DOCKER_MOUNTPOINT}"; do
         if mountpoint -q "${tgt}" 2>/dev/null; then
-            umount "${tgt}" || true
+            if ! umount "${tgt}"; then
+                error "Failed to unmount ${tgt} — refusing to delete mounted directory"
+                exit 1
+            fi
         fi
-        # Remove fstab bind mount entry (matched by target path)
-        sed -i "\|[[:space:]]${tgt}[[:space:]]|d" /etc/fstab
-        # Remove the now-empty mountpoint directory
-        rm -rf "${tgt}"
+        if mountpoint -q "${tgt}" 2>/dev/null; then
+            error "${tgt} is still mounted — refusing to delete"
+            exit 1
+        fi
+        # Remove fstab entry (exact field-2 mountpoint match)
+        _remove_fstab_mountpoint "${tgt}"
+        # Remove the now-unmounted mountpoint directory
+        if [[ -L "${tgt}" ]]; then
+            rm -f "${tgt}"
+        elif [[ -d "${tgt}" ]]; then
+            rm -rf "${tgt}"
+        fi
     done
 
-    if mountpoint -q "${CONTAINER_RUNTIME_MOUNT}" 2>/dev/null; then
-        warn "Unmounting ${CONTAINER_RUNTIME_MOUNT}..."
-        umount "${CONTAINER_RUNTIME_MOUNT}" || true
-        info "Unmounted ${CONTAINER_RUNTIME_MOUNT}"
+    if [[ "${CONTAINER_RUNTIME_MOUNT}" != "${DOCKER_MOUNTPOINT}" ]]; then
+        if mountpoint -q "${CONTAINER_RUNTIME_MOUNT}" 2>/dev/null; then
+            warn "Unmounting ${CONTAINER_RUNTIME_MOUNT}..."
+            if ! umount "${CONTAINER_RUNTIME_MOUNT}"; then
+                error "Failed to unmount ${CONTAINER_RUNTIME_MOUNT} — refusing to delete mounted directory"
+                exit 1
+            fi
+            info "Unmounted ${CONTAINER_RUNTIME_MOUNT}"
+        fi
+        if mountpoint -q "${CONTAINER_RUNTIME_MOUNT}" 2>/dev/null; then
+            error "${CONTAINER_RUNTIME_MOUNT} is still mounted — refusing to delete"
+            exit 1
+        fi
+        _remove_fstab_mountpoint "${CONTAINER_RUNTIME_MOUNT}"
+        if [[ -L "${CONTAINER_RUNTIME_MOUNT}" ]]; then
+            rm -f "${CONTAINER_RUNTIME_MOUNT}"
+        elif [[ -d "${CONTAINER_RUNTIME_MOUNT}" ]]; then
+            rm -rf "${CONTAINER_RUNTIME_MOUNT}"
+        fi
     fi
-    sed -i "\|${CONTAINER_RUNTIME_MOUNT}|d" /etc/fstab
     info "Removed runtime mount fstab entries — underlying disk/LV NOT wiped (manual step)"
 
     # Remove loopback image and its fstab entry if present
@@ -411,11 +473,13 @@ if [[ "$UNINSTALL" == true ]]; then
         rm -f "${LOOPBACK_IMG}"
         info "Removed loopback image"
     fi
-    sed -i "\|${LOOPBACK_IMG}|d" /etc/fstab
+    _remove_fstab_source "${LOOPBACK_IMG}"
     info "Removed loopback image fstab entries"
 
-    # Remove any leftover data directories and config
-    rm -rf "${CONTAINER_RUNTIME_MOUNT}" /etc/docker
+    systemctl daemon-reload 2>/dev/null || true
+
+    # Remove any leftover Docker config
+    rm -rf /etc/docker
     rm -f /etc/modprobe.d/blacklist-nouveau.conf
     update-initramfs -u 2>/dev/null || true
     rm -f "$STATE_FILE"
@@ -491,21 +555,18 @@ disk_is_unused() {
 # GPG fingerprint verification helper
 verify_gpg_key() {
     local keyfile="$1" expected_fp="$2" label="$3"
-    local actual_fp
-    actual_fp=$(gpg --no-default-keyring --keyring "gnupg-ring:${keyfile}" \
-        --fingerprint 2>/dev/null \
-        | grep -A1 "^pub" | tail -1 | tr -d ' ') || true
-    # Normalise: strip spaces from expected
-    local expected_norm; expected_norm=$(echo "$expected_fp" | tr -d ' ')
-    if [[ -z "$actual_fp" ]]; then
-        warn "Could not read fingerprint from ${label} key — skipping verification"
-        return 0
+    local actual_fps expected_norm
+    expected_norm=$(printf '%s' "$expected_fp" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
+    actual_fps=$(gpg --batch --show-keys --with-colons "$keyfile" 2>/dev/null \
+        | awk -F: '$1 == "fpr" { print toupper($10) }') || true
+    if [[ -z "$actual_fps" ]]; then
+        error "Could not read fingerprint from ${label} GPG key (${keyfile})"
+        return 1
     fi
-    if [[ "$actual_fp" != *"${expected_norm}"* ]] && \
-       [[ "${expected_norm}" != *"${actual_fp}"* ]]; then
+    if ! grep -Fxq "$expected_norm" <<< "$actual_fps"; then
         error "${label} GPG key fingerprint mismatch!"
         error "  Expected: ${expected_norm}"
-        error "  Got:      ${actual_fp}"
+        error "  Got:      $(tr '\n' ' ' <<< "$actual_fps")"
         return 1
     fi
     success "${label} GPG key fingerprint verified"
@@ -586,7 +647,7 @@ _runpod_grow_root() {
 }
 
 _runpod_verify_volume() {
-    local device="$1" uuid actual options
+    local device="$1" require_mounted="${2:-false}" uuid actual options
     [[ "$(blkid -s TYPE -o value "$device")" == xfs ]] || {
         error "${device} must already be XFS; refusing to reformat existing data"
         return 1
@@ -608,6 +669,9 @@ _runpod_verify_volume() {
             error "Docker XFS mount needs prjquota; unmount/remount during maintenance first"
             return 1
         fi
+    elif [[ "$require_mounted" == true ]]; then
+        error "${DOCKER_MOUNTPOINT} is not mounted"
+        return 1
     fi
 }
 
@@ -648,11 +712,11 @@ _runpod_disk_setup() {
     sed -i "\|[[:space:]]${DOCKER_MOUNTPOINT}[[:space:]]|d" /etc/fstab
     echo "UUID=${uuid}  ${DOCKER_MOUNTPOINT}  xfs  defaults,noatime,prjquota,nofail  0  0" >> /etc/fstab
     systemctl daemon-reload
-    mountpoint -q "$DOCKER_MOUNTPOINT" || mount "$DOCKER_MOUNTPOINT"
-    _runpod_verify_volume "$device" || return 1
-    _migrate_runpod_staged_docker_data
-    _migrate_existing_data
-    _ensure_subdirs_and_bind_mounts
+    mountpoint -q "$DOCKER_MOUNTPOINT" || mount "$DOCKER_MOUNTPOINT" || return 1
+    _runpod_verify_volume "$device" true || return 1
+    _migrate_runpod_staged_docker_data || return 1
+    _migrate_existing_data || return 1
+    _ensure_subdirs_and_bind_mounts || return 1
     success "RunPod docker-lv mounted by UUID at ${DOCKER_MOUNTPOINT}; containerd bind retained"
 }
 
@@ -666,11 +730,12 @@ phase_disk_setup() {
         return $?
     fi
 
-    # If the shared volume is already mounted at our target path, just verify
-    # the subdirs and bind mounts are in place and return early
+    # If the shared volume is already mounted at our target path, migrate any
+    # pre-existing root data and verify subdirs and bind mounts before returning
     if mountpoint -q "${CONTAINER_RUNTIME_MOUNT}" 2>/dev/null; then
         success "${CONTAINER_RUNTIME_MOUNT} already mounted — verifying layout..."
-        _ensure_subdirs_and_bind_mounts
+        _migrate_existing_data || return 1
+        _ensure_subdirs_and_bind_mounts || return 1
         return 0
     fi
 
@@ -917,8 +982,9 @@ phase_disk_setup() {
 
     # Verify volume size
     local vol_free; vol_free=$(free_gb_on_mount "${CONTAINER_RUNTIME_MOUNT}")
-    (( vol_free < MIN_CONTAINER_VOL_GB )) && \
+    if (( vol_free < MIN_CONTAINER_VOL_GB )); then
         warn "Volume only ${vol_free} GB free — recommend at least ${MIN_CONTAINER_VOL_GB} GB for GPU workloads"
+    fi
 
     # Migrate any existing data from root, then create subdirs and bind mounts
     _migrate_runpod_staged_docker_data
@@ -1006,8 +1072,9 @@ _provision_loopback_image() {
 
     # Verify size
     local vol_free; vol_free=$(free_gb_on_mount "${CONTAINER_RUNTIME_MOUNT}")
-    (( vol_free < MIN_CONTAINER_VOL_GB )) && \
+    if (( vol_free < MIN_CONTAINER_VOL_GB )); then
         warn "Loopback volume only ${vol_free} GB — recommend at least ${MIN_CONTAINER_VOL_GB} GB for GPU workloads"
+    fi
 
     # Migrate existing data then set up bind mounts + fstab entries.
     # _ensure_subdirs_and_bind_mounts appends the two bind entries after the
@@ -1039,6 +1106,7 @@ _provision_loopback_image() {
 # -----------------------------------------------------------------------------
 _prepare_runpod_direct_mount_target() {
     [[ "$RUNPOD_STORAGE_LAYOUT" == true ]] || return 0
+    RUNPOD_STAGED_DOCKER_DIR=""
 
     if mountpoint -q "${DOCKER_MOUNTPOINT}" 2>/dev/null; then
         return 0
@@ -1051,12 +1119,16 @@ _prepare_runpod_direct_mount_target() {
         local item_count
         item_count=$(find "${DOCKER_MOUNTPOINT}" -maxdepth 1 -mindepth 1 2>/dev/null | wc -l)
         if (( item_count > 0 )); then
-            for svc in docker containerd; do
-                systemctl is-active --quiet "$svc" 2>/dev/null && \
-                    { info "Stopping ${svc} before staging ${DOCKER_MOUNTPOINT}..."; systemctl stop "$svc"; }
+            for svc in docker.socket docker containerd; do
+                if systemctl is-active --quiet "$svc" 2>/dev/null; then
+                    info "Stopping ${svc} before staging ${DOCKER_MOUNTPOINT}..."
+                    systemctl stop "$svc"
+                fi
             done
-            warn "Existing data found in ${DOCKER_MOUNTPOINT} (${item_count} items) — staging before direct mount"
-            mv "${DOCKER_MOUNTPOINT}" "${DOCKER_MOUNTPOINT}.pre-migration.bak"
+            local staged_dir="${DOCKER_MOUNTPOINT}.pre-migration.$(date +%Y%m%d%H%M%S).$$.bak"
+            warn "Existing data found in ${DOCKER_MOUNTPOINT} (${item_count} items) — staging to ${staged_dir} before direct mount"
+            mv "${DOCKER_MOUNTPOINT}" "${staged_dir}"
+            RUNPOD_STAGED_DOCKER_DIR="${staged_dir}"
         else
             rm -rf "${DOCKER_MOUNTPOINT}"
             info "${DOCKER_MOUNTPOINT} was empty — removed before direct mount"
@@ -1069,12 +1141,12 @@ _prepare_runpod_direct_mount_target() {
 _migrate_runpod_staged_docker_data() {
     [[ "$RUNPOD_STORAGE_LAYOUT" == true ]] || return 0
 
-    local backup="${DOCKER_MOUNTPOINT}.pre-migration.bak"
-    [[ -d "${backup}" ]] || return 0
+    local backup="${RUNPOD_STAGED_DOCKER_DIR:-}"
+    [[ -n "${backup}" && -d "${backup}" ]] || return 0
 
     local item_count
     item_count=$(find "${backup}" -maxdepth 1 -mindepth 1 2>/dev/null | wc -l)
-    (( item_count > 0 )) || return 0
+    (( item_count > 0 )) || { RUNPOD_STAGED_DOCKER_DIR=""; return 0; }
 
     warn "Migrating staged Docker data from ${backup} to ${DOCKER_DATA_DIR}..."
     if command -v rsync &>/dev/null; then
@@ -1082,7 +1154,10 @@ _migrate_runpod_staged_docker_data() {
     else
         cp -ax "${backup}/." "${DOCKER_DATA_DIR}/"
     fi
-    success "Migrated ${backup} → ${DOCKER_DATA_DIR}"
+    local migrated_backup="${backup}.migrated"
+    mv "${backup}" "${migrated_backup}"
+    RUNPOD_STAGED_DOCKER_DIR=""
+    success "Migrated ${backup} → ${DOCKER_DATA_DIR} (archived at ${migrated_backup})"
 }
 
 # -----------------------------------------------------------------------------
@@ -1109,9 +1184,11 @@ _migrate_existing_data() {
                 warn "Existing data found in ${src_path} (${item_count} items) — migrating to ${dest}..."
 
                 # Stop services before touching their data
-                for svc in docker containerd; do
-                    systemctl is-active --quiet "$svc" 2>/dev/null && \
-                        { info "Stopping ${svc} for migration..."; systemctl stop "$svc"; }
+                for svc in docker.socket docker containerd; do
+                    if systemctl is-active --quiet "$svc" 2>/dev/null; then
+                        info "Stopping ${svc} for migration..."
+                        systemctl stop "$svc"
+                    fi
                 done
 
                 mkdir -p "${dest}"
@@ -1122,9 +1199,10 @@ _migrate_existing_data() {
                     cp -ax "${src_path}/." "${dest}/"
                 fi
 
-                # Rename the original to a backup rather than deleting immediately
-                mv "${src_path}" "${src_path}.pre-migration.bak"
-                success "Migrated ${src_path} → ${dest} (backup: ${src_path}.pre-migration.bak)"
+                # Rename the original to a unique backup rather than deleting immediately
+                local backup_dir="${src_path}.pre-migration.$(date +%Y%m%d%H%M%S).$$.bak"
+                mv "${src_path}" "${backup_dir}"
+                success "Migrated ${src_path} → ${dest} (backup: ${backup_dir})"
             else
                 # Empty directory — just remove it so we can create the bind mount cleanly
                 rm -rf "${src_path}"
@@ -1169,7 +1247,9 @@ _ensure_subdirs_and_bind_mounts() {
         if mountpoint -q "${CONTAINERD_MOUNTPOINT}" 2>/dev/null; then
             info "${CONTAINERD_MOUNTPOINT} already mounted"
         else
-            [[ -L "${CONTAINERD_MOUNTPOINT}" ]] && rm -f "${CONTAINERD_MOUNTPOINT}"
+            if [[ -L "${CONTAINERD_MOUNTPOINT}" ]]; then
+                rm -f "${CONTAINERD_MOUNTPOINT}"
+            fi
             [[ -d "${CONTAINERD_MOUNTPOINT}" ]] || mkdir -p "${CONTAINERD_MOUNTPOINT}"
             mount --bind "${CONTAINERD_DATA_DIR}" "${CONTAINERD_MOUNTPOINT}"
             success "Bind-mounted: ${CONTAINERD_DATA_DIR} → ${CONTAINERD_MOUNTPOINT}"
@@ -1223,7 +1303,7 @@ phase_docker_install() {
     info "Adding Docker APT repository..."
     mkdir -p /etc/apt/keyrings
     curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
-        | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+        | gpg --batch --yes --dearmor -o /etc/apt/keyrings/docker.gpg
     chmod a+r /etc/apt/keyrings/docker.gpg
 
     # Verify Docker GPG key fingerprint
@@ -1271,10 +1351,10 @@ phase_daemon_config() {
     fi
 
     mkdir -p /etc/docker
-    [[ -f "${DAEMON_JSON}" ]] && {
+    if [[ -f "${DAEMON_JSON}" ]]; then
         warn "${DAEMON_JSON} already exists — backing up to ${DAEMON_JSON}.bak"
         cp "${DAEMON_JSON}" "${DAEMON_JSON}.bak"
-    }
+    fi
 
     # data-root points to the docker subdir on the shared XFS volume
     python3 - <<PYEOF
@@ -1291,9 +1371,12 @@ with open("${DAEMON_JSON}", "w") as f:
 PYEOF
 
     # Validate
-    python3 -c "import json; json.load(open('${DAEMON_JSON}'))" \
-        && success "daemon.json valid" \
-        || { error "daemon.json JSON validation failed"; exit 1; }
+    if python3 -c "import json; json.load(open('${DAEMON_JSON}'))"; then
+        success "daemon.json valid"
+    else
+        error "daemon.json JSON validation failed"
+        return 1
+    fi
 
     systemctl restart docker
     success "Daemon configured: data-root=${DOCKER_DATA_DIR}, log-rotation=100m×3, storage=${storage_driver}"
@@ -1375,6 +1458,7 @@ phase_nvidia_toolkit() {
         if [[ "$NON_INTERACTIVE" == false ]]; then
             confirm "Continue installing NVIDIA Container Toolkit anyway?" || {
                 info "Skipping NVIDIA Container Toolkit"
+                SKIP_NVIDIA_TOOLKIT=true
                 return 0
             }
         fi
@@ -1382,18 +1466,29 @@ phase_nvidia_toolkit() {
 
     info "Adding NVIDIA APT repository..."
     curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey \
-        | gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+        | gpg --batch --yes --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
 
     verify_gpg_key \
         "/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg" \
         "$NVIDIA_GPG_FP" "NVIDIA"
 
-    curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list \
-        | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' \
-        | tee /etc/apt/sources.list.d/nvidia-container-toolkit.list > /dev/null
-
-    local host_arch; host_arch=$(dpkg --print-architecture)
-    sed -i "s/\$(ARCH)/${host_arch}/" /etc/apt/sources.list.d/nvidia-container-toolkit.list
+    local host_arch tmp_nvidia_list
+    host_arch=$(dpkg --print-architecture)
+    tmp_nvidia_list=$(mktemp)
+    if ! curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list \
+        | sed -e 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' \
+              -e "s/\$(ARCH)/${host_arch}/g" > "$tmp_nvidia_list"; then
+        rm -f "$tmp_nvidia_list"
+        error "Failed to download NVIDIA Container Toolkit APT repository list"
+        return 1
+    fi
+    if [[ ! -s "$tmp_nvidia_list" ]]; then
+        rm -f "$tmp_nvidia_list"
+        error "Downloaded NVIDIA Container Toolkit APT repository list is empty"
+        return 1
+    fi
+    install -m 0644 "$tmp_nvidia_list" /etc/apt/sources.list.d/nvidia-container-toolkit.list
+    rm -f "$tmp_nvidia_list"
 
     apt-get update -qq
     apt-get install -y nvidia-container-toolkit
@@ -1551,7 +1646,7 @@ TARGET_USER="${SUDO_USER:-}"
 [[ -n "$TARGET_USER" ]] && \
     warn "ACTION: Re-login as '${TARGET_USER}' to use Docker without sudo"
 
-if ! lsmod | grep -q "^nvidia " 2>/dev/null; then
+if [[ ! -d /sys/module/nvidia ]]; then
     warn "ACTION: Reboot required to load NVIDIA driver / apply nouveau blacklist"
 fi
 

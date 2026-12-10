@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Optional CSV output file
-csv_file="$1"
+csv_file="${1:-}"
 
 # Terminal color codes
 RED='\033[0;31m'
@@ -29,7 +29,7 @@ trap 'rm -f "$slot_file" "$lines_file"' EXIT
 
 # CSV Header
 if [[ -n "$csv_file" ]]; then
-    echo "Slot,PCI Address,GPU Name,Serial Number,Gen(Current),Gen(Max),Width(Current),Width(Max),LnkSpeed,LnkWidth,Degraded" > "$csv_file"
+    echo "GPU#,Slot,PCI Address,GPU Name,Serial Number,Gen(Current),Gen(Max),Width(Current),Width(Max),LnkSpeed,LnkWidth,Degraded" > "$csv_file"
 fi
 
 echo -e "=== PCIe Slot ↔ GPU Mapping ==="
@@ -67,9 +67,9 @@ nvidia-smi --query-gpu=pci.bus_id,name,serial,pcie.link.gen.gpucurrent,pcie.link
 
     # Match slot
     slot_name="(Unknown)"
-    match=$(grep "^$pci_trimmed|" "$slot_file")
+    match=$(awk -F'|' -v key="$pci_trimmed" '$1 == key { print $2; exit }' "$slot_file")
     if [[ -n "$match" ]]; then
-        slot_name=$(echo "$match" | cut -d'|' -f2)
+        slot_name="$match"
     fi
 
     # Read LnkSta
@@ -77,8 +77,14 @@ nvidia-smi --query-gpu=pci.bus_id,name,serial,pcie.link.gen.gpucurrent,pcie.link
     link_width="N/A"
     degraded=0
     
+    # Normalize 8-digit nvidia-smi domain to 4-digit domain for lspci
+    pci_lspci="$pci_lower"
+    if [[ "$pci_lspci" =~ ^0000([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])$ ]]; then
+        pci_lspci="${BASH_REMATCH[1]}"
+    fi
+
     # lspci might fail if device is in a bad state, suppress stderr
-    lspci_output=$(lspci -s "$pci_lower" -vv 2>/dev/null)
+    lspci_output=$(lspci -s "$pci_lspci" -vv 2>/dev/null)
     if [[ -n "$lspci_output" ]]; then
         link_line=$(echo "$lspci_output" | grep -i "LnkSta:" | head -n1)
         if [[ -n "$link_line" ]]; then
@@ -89,7 +95,8 @@ nvidia-smi --query-gpu=pci.bus_id,name,serial,pcie.link.gen.gpucurrent,pcie.link
     fi
 
     # Additional degradation logic
-    if [[ "$gen_cur" -lt "$gen_max" || "$width_cur" -lt "$width_max" ]]; then
+    if [[ "$gen_cur" =~ ^[0-9]+$ && "$gen_max" =~ ^[0-9]+$ && "$gen_cur" -lt "$gen_max" ]] || \
+       [[ "$width_cur" =~ ^[0-9]+$ && "$width_max" =~ ^[0-9]+$ && "$width_cur" -lt "$width_max" ]]; then
         degraded=1
     fi
 

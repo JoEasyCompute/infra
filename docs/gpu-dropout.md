@@ -54,7 +54,7 @@ sudo gpu-dropout status
 sudo gpu-dropout cancel-aer-trial
 ```
 
-The setup command starts the recorder and stages a one-shot GRUB entry on supported hosts with a verified default and a writable environment. The trial entry is the normal entry without `pci=noaer` and `pcie_aspm=off`. It keeps every other option and adds `pcie_aspm.policy=performance` when absent, so ASPM stays off. Reboot at the scheduled maintenance time. GRUB consumes the selection during the trial boot, and the original default applies on the following boot. The cancellation command clears this tool's selection and removes its trial entry before the reboot.
+The setup command starts the recorder and stages a one-shot GRUB entry on supported hosts with a verified default (`GRUB_DEFAULT=0` or quoted `"0"`/`'0'`) and a writable environment. The trial entry is the normal entry without `pci=noaer` and `pcie_aspm=off`. It keeps every other option and adds `pcie_aspm.policy=performance` when absent, so ASPM stays off. Reboot at the scheduled maintenance time. GRUB consumes the selection during the trial boot, and the original default applies on the following boot. The cancellation command clears this tool's `grubenv` `next_entry` selection (even if `custom.cfg` was already removed) and removes its trial entry before the reboot. `gpu-dropout.service` runs with `ProtectSystem=strict` and `PrivateTmp=yes` so probe temp files remain writable.
 
 After the trial boot, run status again. `active` on every GPU means Linux owns AER on those paths. Native AER changes error handling: a fatal error can trigger a kernel link reset or DPC containment, and a noisy link can flood the kernel log with correctable errors. Watch the log during the trial.
 

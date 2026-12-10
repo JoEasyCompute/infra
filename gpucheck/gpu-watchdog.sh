@@ -18,14 +18,14 @@ log() {
     echo "$ts [$(hostname)] $msg" | tee -a "$LOG_FILE"
 }
 
-# 1) Check for relevant kernel messages in the last 5 minutes
-if ! journalctl -k --since "5 minutes ago" 2>/dev/null | \
+# 1) Check for relevant kernel messages in the last 7 minutes
+if ! journalctl -k --since "7 minutes ago" 2>/dev/null | \
     grep -E "fallen off the bus|Xid .*fallen off the bus" >/dev/null 2>&1; then
     # No recent "fallen off the bus" events detected, exit quietly
     exit 0
 fi
 
-log "Detected GPU 'fallen off the bus' event in kernel log (last 5 minutes)."
+log "Detected GPU 'fallen off the bus' event in kernel log (last 7 minutes)."
 
 # 2) Sanity check for nvidia-smi
 if ! command -v nvidia-smi >/dev/null 2>&1; then
@@ -35,9 +35,7 @@ if ! command -v nvidia-smi >/dev/null 2>&1; then
 fi
 
 if ! nvidia-smi >/dev/null 2>&1; then
-    log "nvidia-smi failed; unable to talk to GPUs. Marking node as requiring restart."
-    touch "$FLAG_FILE"
-    exit 1
+    log "nvidia-smi failed; continuing with best-effort recovery (GPU reset and module reload)."
 fi
 
 # 3) Try best-effort GPU reset where supported

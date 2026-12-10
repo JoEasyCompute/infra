@@ -27,8 +27,20 @@ import os, pathlib, stat, sys
 name = pathlib.Path(sys.argv[0]).name
 node = pathlib.Path(os.environ["TEST_NODE"])
 if name == "stat":
-    info = pathlib.Path(sys.argv[-1]).stat()
-    print("0:" + oct(stat.S_IMODE(info.st_mode))[2:])
+    fmt = sys.argv[2] if len(sys.argv) >= 4 and sys.argv[1] == "-c" else ""
+    target = sys.argv[-1]
+    if fmt == "%d:%i":
+        if (node / "bind-mismatch").exists() and target == "/var/lib/containerd":
+            print("99:999")
+        elif target in ("/var/lib/containerd", "/var/lib/docker/containerd", "/data/container-runtime/containerd"):
+            print("42:1002")
+        elif target in ("/var/lib/docker", "/data/container-runtime/docker"):
+            print("42:1001")
+        else:
+            sys.exit(1)
+    else:
+        info = pathlib.Path(target).stat()
+        print("0:" + oct(stat.S_IMODE(info.st_mode))[2:])
 elif name == "sed" and sys.argv[1] == "-i":
     path = pathlib.Path(sys.argv[-1])
     prefix = sys.argv[2][2:-3]
@@ -43,7 +55,7 @@ elif name == "mountpoint":
     args = node / "docker.args"
     sys.exit(0 if args.exists() and "--runpod-storage-layout" in args.read_text() else 1)
 elif name == "findmnt":
-    print("/var/lib/docker/containerd")
+    print("/dev/nvme2n1[/containerd]")
 elif name == "df":
     print("Filesystem Size Used Avail Use% Mounted\\ntest 10G 1G 9G 10% /test")
 elif name == "nvidia-smi":
@@ -79,7 +91,9 @@ elif name == "nvidia-smi":
 
     def scenario(kind):
         node, script = fixture(kind, "resume")
-        run(node, script, "--non-interactive", "--disk", "/dev/nvme2n1", "--vg", "gpu-vg", "--with-compose", "--runpod-storage-layout", "--freeze-gpu-stack")
+        run(node, script, "--non-interactive", "--disk", "/dev/nvme2n1", "--vg", "gpu-vg", ok=False)
+        run(node, script, "--unknown-flag", ok=False)
+        run(node, script, "--non-interactive", "--disk", "/dev/nvme2n1", "--with-compose", "--runpod-storage-layout", "--freeze-gpu-stack")
         config = node / "state/provision.config"
         check(config.exists(), "provision options were not saved before reboot")
         check(not (node / "docker.args").exists(), "stage2 ran after reboot was requested")
@@ -87,18 +101,30 @@ elif name == "nvidia-smi":
         check(config.parent.stat().st_mode & 0o777 == 0o700, "state directory permissions must be 700")
         run(node, script, "--resume", "--non-interactive")
         args = (node / "docker.args").read_text().splitlines()
-        for arg in ("--disk", "/dev/nvme2n1", "--vg", "gpu-vg", "--with-compose", "--runpod-storage-layout"):
+        for arg in ("--disk", "/dev/nvme2n1", "--with-compose", "--runpod-storage-layout"):
             check(arg in args, "resume lost " + arg)
         check((node / "state/.provision_complete").exists(), "resume did not complete")
         before = config.read_bytes()
+        log_before = (node / "logs/provision.log").read_bytes()
         run(node, script, "--status", "--disk", "/dev/ignored")
         check(config.read_bytes() == before, "status changed saved config")
+        check((node / "logs/provision.log").read_bytes() == log_before, "status modified provision.log")
         (node / "state/provision.state").write_text("")
-        run(node, script, "--resume", "--disk", "/dev/nvme3n1", "--unfreeze-gpu-stack")
+        run(node, script, "--resume", "--vg", "gpu-vg", "--unfreeze-gpu-stack")
         check("--unfreeze-gpu-stack" in (node / "base.args").read_text(), "explicit unfreeze did not override saved freeze")
         check("--freeze-gpu-stack\n" not in (node / "base.args").read_text(), "saved freeze conflicts with explicit unfreeze")
         run(node, script, "--resume", "--non-interactive")
-        check("/dev/nvme3n1" in (node / "docker.args").read_text(), "override did not persist")
+        vg_args = (node / "docker.args").read_text().splitlines()
+        check("--vg" in vg_args and "gpu-vg" in vg_args, "vg override did not persist")
+        check("--disk" not in vg_args, "vg override did not clear saved disk")
+        (node / "state/provision.state").write_text("stage1_driver=complete\n")
+        (node / "bind-mismatch").touch()
+        run(node, script, "--resume", "--non-interactive", ok=False)
+        check("stage2_docker=failed" in (node / "state/provision.state").read_text(), "stage2 mount failure did not mark stage2_docker=failed")
+        (node / "bind-mismatch").unlink()
+        run(node, script, "--resume", "--disk", "/dev/nvme3n1", "--non-interactive")
+        disk_args = (node / "docker.args").read_text().splitlines()
+        check("/dev/nvme3n1" in disk_args and "--vg" not in disk_args, "disk override did not clear saved vg")
         run(node, script, "--reset-state", "--non-interactive")
         run(node, script, "--resume", "--non-interactive")
         check("--disk" not in (node / "docker.args").read_text(), "reset retained old disk")

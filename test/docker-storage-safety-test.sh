@@ -30,6 +30,7 @@ run_case() (
     info() { :; }; success() { :; }; warn() { :; }; error() { echo "$*" >&2; }
     confirm() { return 0; }
     mountpoint() { [[ "$scenario" == mounted_target ]]; }
+    _migrate_existing_data() { echo migrate_existing >> "$trace"; }
     _ensure_subdirs_and_bind_mounts() { echo reused_mount >> "$trace"; }
     # Mock the block-device predicate while retaining ordinary test semantics.
     test() {
@@ -113,7 +114,7 @@ check() {
         disk) [[ "$trace" != *'mkfs -f '* && $status == 70 && "$trace" == *' /dev/chosen' && "$trace" != *lvcreate* ]] ;;
         vg) [[ "$trace" != *'mkfs -f '* && $status == 70 && "$trace" == *'lvcreate -l 80%FREE -n container_rt chosen-vg'* && "$trace" == *' /dev/chosen-vg/container_rt'* ]] ;;
         no_disk) [[ "$trace" != *' /dev/chosen' && "$trace" != *'UNEXPECTED'* && $status != 0 ]] ;;
-        reused) [[ $status == 0 && "$trace" == reused_mount ]] ;;
+        reused) [[ $status == 0 && "$trace" == $'migrate_existing\nreused_mount' ]] ;;
         abort) [[ $status != 0 && $status != 70 && $status != 71 && -z "$trace" ]] ;;
     esac && { echo "PASS $scenario"; return; }
     echo "FAIL $scenario: expected $expected, exit=$status, operations=[$trace]"

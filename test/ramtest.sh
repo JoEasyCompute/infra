@@ -73,11 +73,11 @@ while [[ $# -gt 0 ]]; do
         --quick)       MODE="quick"; DURATION=900 ;;
         --full)        MODE="full";  DURATION=3600 ;;
         --burn)        MODE="burn";  DURATION=14400 ;;
-        --duration)    DURATION="$2"; shift ;;
-        --mem-gb)      MEM_GB_INPUT="$2"; shift ;;
-        --reserve-gb)  RESERVE_GB_INPUT="$2"; shift ;;
-        --threads)     THREADS="$2"; shift ;;
-        --log-dir)     LOG_DIR="$2"; shift ;;
+        --duration)    [[ $# -ge 2 ]] || die "--duration requires a value"; DURATION="$2"; shift ;;
+        --mem-gb)      [[ $# -ge 2 ]] || die "--mem-gb requires a value"; MEM_GB_INPUT="$2"; shift ;;
+        --reserve-gb)  [[ $# -ge 2 ]] || die "--reserve-gb requires a value"; RESERVE_GB_INPUT="$2"; shift ;;
+        --threads)     [[ $# -ge 2 ]] || die "--threads requires a value"; THREADS="$2"; shift ;;
+        --log-dir)     [[ $# -ge 2 ]] || die "--log-dir requires a value"; LOG_DIR="$2"; shift ;;
         --no-install)  NO_INSTALL=true ;;
         --keep-going)  STOP_ON_ERROR=false ;;
         -h|--help)     usage ;;
@@ -149,22 +149,22 @@ sum_glob_values() {
 }
 
 snapshot_edac() {
+    shopt -s nullglob
     local ce_glob=(/sys/devices/system/edac/mc/mc*/ce_count)
     local ue_glob=(/sys/devices/system/edac/mc/mc*/ue_count)
-    shopt -s nullglob
     if (( ${#ce_glob[@]} == 0 && ${#ue_glob[@]} == 0 )); then
         shopt -u nullglob
         echo "unsupported"
         return
     fi
     shopt -u nullglob
-    echo "$(sum_glob_values /sys/devices/system/edac/mc/mc*/ce_count) $(sum_glob_values /sys/devices/system/edac/mc/mc*/ue_count)"
+    echo "$(sum_glob_values "${ce_glob[@]}") $(sum_glob_values "${ue_glob[@]}")"
 }
 
 print_inventory() {
     local ecc_mode="unknown" info_total_gb info_test_gb info_reserve_gb
     if have dmidecode && [[ $EUID -eq 0 ]]; then
-        ecc_mode=$(dmidecode -t memory 2>/dev/null | awk -F: '/Error Correction Type:/ {gsub(/^ +/, "", $2); print $2; exit}')
+        ecc_mode=$(dmidecode -t memory 2>/dev/null | awk -F: '/Error Correction Type:/ && !found {gsub(/^ +/, "", $2); print $2; found=1}' || true)
         [[ -n "$ecc_mode" ]] || ecc_mode="unknown"
     fi
 
@@ -288,7 +288,8 @@ if (( SAT_RC != 0 )); then
     exit "$SAT_RC"
 fi
 
-if grep -Eiq 'error|miscompare|uncorrected' "$LOG_DIR/stressapptest.log"; then
+if grep -Eiv '\b0[[:space:]]+(corrected[[:space:]]+|uncorrected[[:space:]]+|hardware[[:space:]]+)?errors?\b|no[[:space:]]+(corrected[[:space:]]+|uncorrected[[:space:]]+)?errors?|Status:[[:space:]]*PASS' "$LOG_DIR/stressapptest.log" \
+    | grep -Eiq 'hardware error|miscompare|uncorrected|\b[1-9][0-9]*[[:space:]]+errors?\b|Process Error|Report Error'; then
     warn "stressapptest log contains error keywords; inspect $LOG_DIR/stressapptest.log before declaring the host healthy"
 fi
 

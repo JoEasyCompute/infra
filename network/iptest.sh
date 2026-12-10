@@ -16,20 +16,34 @@ fi
 echo "Non-responding IPs:"
 echo "-------------------"
 
-# Read CSV line by line
+# Read CSV line by line (handles missing trailing newline)
 # Assumes IP is in the first column
-while IFS=, read -r ip _; do
-  # Strip leading/trailing whitespace
+while IFS=, read -r ip _ || [[ -n "${ip:-}" ]]; do
+  # Strip UTF-8 BOM, trailing CR, and leading/trailing whitespace
+  ip="${ip#$'\xef\xbb\xbf'}"
+  ip="${ip%$'\r'}"
   ip="${ip#"${ip%%[![:space:]]*}"}"
   ip="${ip%"${ip##*[![:space:]]}"}"
 
-  # Skip empty lines and header if any
+  # Skip empty lines, comments, and non-IP header rows
   [[ -z "$ip" ]] && continue
   [[ "$ip" =~ ^# ]] && continue
-  [[ "$ip" =~ [a-zA-Z] ]] && continue  # crude filter to skip obvious headers
-
-  # Ping with 1 probe, 1 second timeout
-  if ! ping -c 1 -W 1 "$ip" &>/dev/null; then
-    echo "$ip"
+  if [[ "$ip" == *:* ]]; then
+    [[ "$ip" =~ ^[0-9A-Fa-f:.]+(%[[:alnum:]_.-]+)?$ ]] || continue
+    if command -v ping6 >/dev/null 2>&1; then
+      if ! ping6 -c 1 -W 1 "$ip" &>/dev/null; then
+        echo "$ip"
+      fi
+    else
+      if ! ping -6 -c 1 -W 1 "$ip" &>/dev/null; then
+        echo "$ip"
+      fi
+    fi
+  else
+    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || continue
+    # Ping with 1 probe, 1 second timeout
+    if ! ping -c 1 -W 1 "$ip" &>/dev/null; then
+      echo "$ip"
+    fi
   fi
 done < "$INPUT_FILE"

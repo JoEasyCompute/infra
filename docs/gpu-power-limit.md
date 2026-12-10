@@ -79,7 +79,7 @@ The script writes the following service file to `/etc/systemd/system/nvidia-runt
 ```ini
 [Unit]
 Description=NVIDIA runtime policy (persistence + power cap @ <WATTS>W)
-After=multi-user.target systemd-udev-settle.service
+After=systemd-udev-settle.service
 Wants=systemd-udev-settle.service
 
 [Service]

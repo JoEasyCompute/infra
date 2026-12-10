@@ -72,6 +72,8 @@ PREP_SKIP=()
 PREPARED_COMPONENTS=""
 TORCHRUN_BIN=""
 STRESS_BACKEND=""
+GPU_STRESS_BACKEND=""
+PYTORCH_READY=false
 
 GPU_TARGET=""   # set by --gpu <idx[,idx...]>; empty means all GPUs
 SMI_FILTER=""   # set to "-i <idx[,idx...]>" in detect_system when GPU_TARGET is set
@@ -156,7 +158,7 @@ ensure_pytorch_venv() {
     fi
 
     "${venv_dir}/bin/python" -m pip install --upgrade pip --quiet \
-        $PIP_EXTRA 2>&1 | tee -a "$LOG_FILE" || return 1
+        2>&1 | tee -a "$LOG_FILE" || return 1
 }
 
 warn_pytorch_python_runtime() {
@@ -298,6 +300,7 @@ cmake_build() {
     local src="$1" bin="$2"
 
     [ -f "$src/build/$bin" ] && { log "  Already built: $bin"; return 0; }
+    ensure_cmake || return 1
     ensure_repo_rebuild_allowed "$src" "$bin" "$src/build" || return 1
 
     log "  Building $bin..."
@@ -312,6 +315,7 @@ cmake_build() {
     archs_cmake=$(echo "$CUDA_ARCH_LIST" | tr ' ' ';')
 
     in_dir "$src" bash -c "
+        set -euo pipefail
         rm -rf build && mkdir build && cd build
         cmake .. \
             -DCMAKE_CUDA_COMPILER='$NVCC_PATH' \
@@ -356,15 +360,16 @@ find_cuda_sample_source() {
 # Translates nvidia-smi clocks_throttle_reasons.active hex bitmask into
 # human-readable labels, returning only the bits that represent real problems.
 #
-# Bitmask reference:
+# Bitmask reference (NVML nvmlClocksThrottleReason*):
 #   0x001  gpu_idle                  — normal idle clock-down, ignore
 #   0x002  applications_clocks       — app clock setting, ignore
 #   0x004  sw_power_cap              — driver idle power saving, ignore
 #   0x008  hw_slowdown               — REAL: HW thermal or power event
 #   0x010  sync_boost                — normal multi-GPU sync, ignore
 #   0x020  sw_thermal_slowdown       — REAL: SW thermal limit hit
-#   0x040  hw_power_brake_slowdown   — REAL: external power brake signal
-#   0x080  display_clocks            — normal display setting, ignore
+#   0x040  hw_thermal_slowdown       — REAL: HW thermal limit hit
+#   0x080  hw_power_brake_slowdown   — REAL: external power brake signal
+#   0x100  display_clocks            — normal display setting, ignore
 #
 # Prints "Not Active" if no problem bits set, or a comma-separated list of
 # problem names. Exits 1 if any problem bits are set.
@@ -377,7 +382,8 @@ decode_throttle() {
     local problems=()
     (( val & 0x008 )) && problems+=("HW_Slowdown")
     (( val & 0x020 )) && problems+=("SW_Thermal")
-    (( val & 0x040 )) && problems+=("HW_PowerBrake")
+    (( val & 0x040 )) && problems+=("HW_Thermal")
+    (( val & 0x080 )) && problems+=("HW_PowerBrake")
 
     if [ "${#problems[@]}" -eq 0 ]; then
         echo "Not Active"
@@ -401,7 +407,9 @@ run_test() {
     log "========================================"
     local rc=0
     log_run "$@" || rc=$?
-    if [ "$rc" -eq 0 ]; then
+    if [ "$rc" -eq 77 ]; then
+        log "[ NOT RUN ] $name"
+    elif [ "$rc" -eq 0 ]; then
         log "[ PASS ] $name"
         RESULTS_PASS+=("$name")
     else
@@ -669,6 +677,7 @@ prepare_nvbandwidth() {
         ensure_repo_rebuild_allowed "$BUILD_DIR/nvbandwidth" "nvbandwidth" "$BUILD_DIR/nvbandwidth/build" || return 1
         log "  Building nvbandwidth..."
         in_dir "$BUILD_DIR/nvbandwidth" bash -c "
+            set -euo pipefail
             cmake . -DCMAKE_CUDA_COMPILER='$NVCC_PATH'
             make -j$(nproc)
         " 2>&1 | tee -a "$LOG_FILE"
@@ -684,6 +693,7 @@ prepare_nvbandwidth() {
 }
 
 prepare_pytorch() {
+    PYTORCH_READY=false
     warn_pytorch_python_runtime
     if ! PYTORCH_PYTHON=$(find_benchmark_python); then
         mark_prepare_skip "PyTorch runtime" \
@@ -697,6 +707,7 @@ prepare_pytorch() {
         log "ERROR: torchrun not found after installing PyTorch."
         return 1
     fi
+    PYTORCH_READY=true
     log "  Using torchrun: $TORCHRUN_BIN"
 }
 
@@ -710,11 +721,13 @@ prepare_memtest() {
     fi
 
     if [ ! -f "$bin" ]; then
+        ensure_cmake || return 1
         ensure_repo_rebuild_allowed "$BUILD_DIR/cuda_memtest" "cuda_memtest" "$BUILD_DIR/cuda_memtest/build" || return 1
         log "  Building cuda_memtest..."
         local archs_cmake
         archs_cmake=$(echo "$CUDA_ARCH_LIST" | tr ' ' ';')
         in_dir "$BUILD_DIR/cuda_memtest" bash -c "
+            set -euo pipefail
             rm -rf build && mkdir build && cd build
             cmake .. \
                 -DCMAKE_CUDA_COMPILER='$NVCC_PATH' \
@@ -760,19 +773,29 @@ prepare_stress_tools() {
     record_not_run "Sustained Compute Stress / gpu-burn" "build unavailable; using fallback if available"
 
     log "  gpu-fryer and gpu-burn unavailable — preparing PyTorch fallback."
-    prepare_pytorch || return 1
-    STRESS_BACKEND="pytorch"
-    RESULTS_STRESS_LABEL="Sustained Compute Stress / PyTorch fallback"
+    prepare_component_once "pytorch" "PyTorch runtime" prepare_pytorch || return 1
+    if [ "$PYTORCH_READY" = true ]; then
+        STRESS_BACKEND="pytorch"
+        RESULTS_STRESS_LABEL="Sustained Compute Stress / PyTorch fallback"
+    else
+        STRESS_BACKEND=""
+        record_not_run "Sustained Compute Stress / PyTorch fallback" \
+            "benchmark Python 3.11 runtime missing — PyTorch fallback unavailable"
+    fi
 }
 
 prepare_selected_tests() {
     local test
     for test in "${SELECTED_TESTS[@]}"; do
         case "$test" in
-            preflight|ecc|pcie)
+            preflight|ecc)
+                ;;
+            pcie)
+                prepare_component_once "pytorch" "PyTorch runtime" prepare_pytorch || return 1
                 ;;
             clocks)
                 prepare_component_once "clocks" "Clock helper assets" prepare_clocks || return 1
+                prepare_component_once "pytorch" "PyTorch runtime" prepare_pytorch || return 1
                 ;;
             nccl)
                 prepare_component_once "nccl" "NCCL toolchain and nccl-tests" prepare_nccl || return 1
@@ -967,8 +990,13 @@ test_pcie() {
     log "  Managed boot policy: $managed_boot_policy"
     log "  Spinning up GPU load to force links to full speed before sampling..."
 
+    if [ "$PYTORCH_READY" != true ] || [ ! -x "$PYTORCH_VENV/bin/python" ]; then
+        record_not_run "PCIe Link Width / Generation" "PyTorch runtime unavailable for PCIe load helper"
+        return 77
+    fi
+
     # Run load on all GPUs for 10 seconds, sample in the middle while it's active
-    python3 - << 'PYEOF' &
+    "$PYTORCH_VENV/bin/python" - << 'PYEOF' &
 import torch, time
 gpus = list(range(torch.cuda.device_count()))
 if not gpus:
@@ -1093,6 +1121,11 @@ test_clocks() {
     log ""
     log "  Running 30s load to measure sustained clocks..."
 
+    if [ "$PYTORCH_READY" != true ] || [ ! -x "$PYTORCH_VENV/bin/python" ]; then
+        record_not_run "Clock Speed Under Load" "PyTorch runtime unavailable for clock load helper"
+        return 77
+    fi
+
     # Kick off a background GEMM load on all GPUs via Python
     local load_script="$BUILD_DIR/_clock_load.py"
     ensure_build_dir_writable "writing clock-load helper" || return 1
@@ -1112,7 +1145,7 @@ while time.time() < end:
     for g in gpus: torch.cuda.synchronize(g)
 PYEOF
 
-    python3 "$load_script" &
+    "$PYTORCH_VENV/bin/python" "$load_script" &
     local load_pid=$!
 
     # Sample clocks and throttle reasons every 3 seconds for 30 seconds
@@ -1230,6 +1263,7 @@ install_nccl_tests_bin() {
     ensure_repo_rebuild_allowed "$BUILD_DIR/nccl-tests" "nccl-tests" "$BUILD_DIR/nccl-tests/build" || return 1
     log "  Building nccl-tests..."
     in_dir "$BUILD_DIR/nccl-tests" bash -c "
+        set -euo pipefail
         make clean 2>/dev/null || true
         make -j$(nproc) CUDA_HOME='$CUDA_HOME_DIR'
     " 2>&1 | tee -a "$LOG_FILE"
@@ -1274,7 +1308,7 @@ test_nccl() {
     # Re-run with debug output to capture the actual NCCL error
     log ""
     log "  NCCL failed — re-running with NCCL_DEBUG=INFO for diagnostics:"
-    env "${nccl_env[@]}" NCCL_DEBUG=INFO "$perf" -b 8 -e 32M -f 2 -g "$NUM_GPUS" 2>&1 >"$nccl_diag" || true
+    env "${nccl_env[@]}" NCCL_DEBUG=INFO "$perf" -b 8 -e 32M -f 2 -g "$NUM_GPUS" >"$nccl_diag" 2>&1 || true
     nccl_peer_mapping_hint "$nccl_diag" || true
     grep -E "NCCL|WARN|error|Error|fatal" "$nccl_diag" | head -60 | tee -a "$LOG_FILE"
     return 1
@@ -1286,12 +1320,14 @@ test_nccl() {
 
 test_cuda_samples() {
     local rc=0
+    local ran_count=0
 
     log "--- deviceQuery ---"
     if [ "$CUDA_SAMPLES_DEVICEQUERY_READY" = true ]; then
         local dq_bin
         dq_bin=$(find_binary "$BUILD_DIR/cuda-samples" "deviceQuery")
         if [ -n "$dq_bin" ]; then
+            ran_count=$((ran_count + 1))
             "$dq_bin" 2>&1 | tee -a "$LOG_FILE" || rc=1
         else
             record_not_run "CUDA Samples / deviceQuery" "binary unavailable after build"
@@ -1305,12 +1341,17 @@ test_cuda_samples() {
         local p2p_bin
         p2p_bin=$(find_binary "$BUILD_DIR/cuda-samples" "p2pBandwidthLatencyTest")
         if [ -n "$p2p_bin" ]; then
+            ran_count=$((ran_count + 1))
             "$p2p_bin" 2>&1 | tee -a "$LOG_FILE" || rc=1
         else
             record_not_run "CUDA Samples / p2pBandwidthLatencyTest" "binary unavailable after build"
         fi
     else
         log "  NOT BEING RUN: CUDA Samples / p2pBandwidthLatencyTest — build/layout issue already recorded"
+    fi
+
+    if [ "$ran_count" -eq 0 ] && [ "$rc" -eq 0 ]; then
+        return 77
     fi
 
     return $rc
@@ -1331,11 +1372,18 @@ test_nvbandwidth() {
     # nvbandwidth default (~1-2 GB) * num_gpus * concurrent testcases can
     # exhaust VRAM on 4x RTX 5090 when device buffers stack up across tests.
     local vram_mb gpu_count_local buf_mb
-    vram_mb=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits \
-        | head -1 | tr -d ' ')
-    gpu_count_local=$(nvidia-smi --query-gpu=name --format=csv,noheader | wc -l)
+    vram_mb=$(nvidia-smi $SMI_FILTER --query-gpu=memory.total --format=csv,noheader,nounits \
+        | tr -d '\r ' | sort -n | head -1)
+    gpu_count_local=$(nvidia-smi $SMI_FILTER --query-gpu=uuid --format=csv,noheader \
+        | tr -d '\r' | grep -c '^GPU-' || true)
+    [ -n "$gpu_count_local" ] && [ "$gpu_count_local" -gt 0 ] || gpu_count_local="$NUM_GPUS"
     # Use at most 25% of single-GPU VRAM, capped at 512 MB
-    buf_mb=$(( vram_mb / 4 ))
+    if [[ "$vram_mb" =~ ^[0-9]+$ ]] && [ "$vram_mb" -gt 0 ]; then
+        buf_mb=$(( vram_mb / 4 ))
+        [ "$buf_mb" -lt 1 ] && buf_mb=1
+    else
+        buf_mb=256
+    fi
     [ "$buf_mb" -gt 512 ] && buf_mb=512
     log "  Using buffer size: ${buf_mb} MB (GPU VRAM: ${vram_mb} MB x ${gpu_count_local} GPUs)"
 
@@ -1379,12 +1427,18 @@ test_nvbandwidth() {
 # ─────────────────────────────────────────────────────────────────────────────
 
 test_dcgm() {
-    dcgmi discovery -l 2>&1 | tee -a "$LOG_FILE"
-    dcgmi diag -r 3 2>&1 | tee -a "$LOG_FILE"
+    local rc=0
+    dcgmi discovery -l 2>&1 | tee -a "$LOG_FILE" || rc=1
+    local diag_args=(-r 3)
+    [ -n "$GPU_TARGET" ] && diag_args+=(-i "$GPU_TARGET")
+    dcgmi diag "${diag_args[@]}" 2>&1 | tee -a "$LOG_FILE" || rc=1
     # Fields: 203=GPU util, 252=mem util, 150=temp, 155=power draw
     # Hardware/stress subtests are skipped on GeForce GPUs — expected behaviour.
     log "--- dmon (GPU util / mem util / temp / power) ---"
-    dcgmi dmon -e 203,252,150,155 -c 10 2>&1 | tee -a "$LOG_FILE"
+    local dmon_args=(-e 203,252,150,155 -c 10)
+    [ -n "$GPU_TARGET" ] && dmon_args+=(-i "$GPU_TARGET")
+    dcgmi dmon "${dmon_args[@]}" 2>&1 | tee -a "$LOG_FILE" || rc=1
+    return "$rc"
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1396,9 +1450,9 @@ install_pytorch() {
     ensure_pytorch_venv "$PYTORCH_PYTHON" "$PYTORCH_VENV" || return 1
     "${PYTORCH_VENV}/bin/python" -m pip install torch torchvision torchaudio \
         --index-url "https://download.pytorch.org/whl/${TORCH_CUDA}" \
-        --upgrade --force-reinstall --no-cache-dir --quiet $PIP_EXTRA 2>&1 | tee -a "$LOG_FILE"
+        --upgrade --force-reinstall --no-cache-dir --quiet 2>&1 | tee -a "$LOG_FILE" || return 1
     "${PYTORCH_VENV}/bin/python" -m pip install accelerate \
-        --upgrade --force-reinstall --no-cache-dir --quiet $PIP_EXTRA 2>&1 | tee -a "$LOG_FILE"
+        --upgrade --force-reinstall --no-cache-dir --quiet 2>&1 | tee -a "$LOG_FILE" || return 1
 }
 
 find_torchrun() {
@@ -1406,9 +1460,7 @@ find_torchrun() {
         echo "$PYTORCH_VENV/bin/torchrun"
         return 0
     fi
-
-    find "$HOME/.local/bin" /usr/local/bin /usr/bin \
-        -name torchrun 2>/dev/null | head -1
+    return 1
 }
 
 summarize_pytorch_failure() {
@@ -1450,6 +1502,12 @@ summarize_pytorch_failure() {
 }
 
 test_pytorch() {
+    if [ "$PYTORCH_READY" != true ]; then
+        record_not_run "PyTorch Multi-GPU Benchmark" \
+            "benchmark Python 3.11 runtime missing — PyTorch not prepared"
+        return 77
+    fi
+
     local torchrun="${TORCHRUN_BIN:-}"
     if [ -z "$torchrun" ] || [ ! -x "$torchrun" ]; then
         log "ERROR: torchrun not found after installing PyTorch."
@@ -1470,22 +1528,29 @@ import torch.nn as nn
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-dist.init_process_group(backend='nccl')
 local_rank = int(os.environ["LOCAL_RANK"])
 torch.cuda.set_device(local_rank)
+dist.init_process_group(backend='nccl')
 
-model = nn.Linear(10000, 10000).cuda(local_rank)
-model = DDP(model, device_ids=[local_rank])
-x = torch.randn(1000, 10000, device=f"cuda:{local_rank}")
+try:
+    model = nn.Linear(10000, 10000).cuda(local_rank)
+    model = DDP(model, device_ids=[local_rank])
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.001)
+    x = torch.randn(1000, 10000, device=f"cuda:{local_rank}")
 
-for _ in range(100):
-    _ = model(x)
+    for _ in range(20):
+        optimizer.zero_grad(set_to_none=True)
+        out = model(x)
+        loss = out.pow(2).mean()
+        loss.backward()
+        optimizer.step()
 
-torch.cuda.synchronize()
-if local_rank == 0:
-    world = dist.get_world_size()
-    print(f"PyTorch multi-GPU DDP test completed on {world} GPU(s).")
-dist.destroy_process_group()
+    torch.cuda.synchronize()
+    if local_rank == 0:
+        world = dist.get_world_size()
+        print(f"PyTorch multi-GPU DDP test completed on {world} GPU(s).")
+finally:
+    dist.destroy_process_group()
 PYEOF
 
     if [ ! -f "$script" ] || [ ! -s "$script" ]; then
@@ -1539,7 +1604,7 @@ test_cuda_code() {
 
     if [ -z "${NVCC_PATH:-}" ] || [ ! -x "$NVCC_PATH" ]; then
         record_not_run "CUDA int32 stress" "nvcc not found — install the CUDA toolkit or add nvcc to PATH"
-        return 0
+        return 77
     fi
 
     if ! [[ "$seconds" =~ ^[0-9]+$ ]] || [ "$seconds" -lt 1 ]; then
@@ -1551,7 +1616,7 @@ test_cuda_code() {
     gpu_count="${#gpu_rows[@]}"
     if [ "$gpu_count" -le 0 ]; then
         record_not_run "CUDA int32 stress" "no visible GPUs found"
-        return 0
+        return 77
     fi
 
     log "  CUDA int32 stress duration: ${seconds}s per visible GPU"
@@ -1641,6 +1706,7 @@ build_gpu_fryer() {
     ensure_repo_rebuild_allowed "$BUILD_DIR/gpu-fryer" "gpu-fryer" "$BUILD_DIR/gpu-fryer/target" || return 1
     LIBRARY_PATH="$CUDA_HOME_DIR/lib64:${LIBRARY_PATH:-}" \
         in_dir "$BUILD_DIR/gpu-fryer" bash -c "
+            set -euo pipefail
             cargo build --release
             cp target/release/gpu-fryer .
         " 2>&1 | tee -a "$LOG_FILE"
@@ -1661,15 +1727,15 @@ build_gpu_burn() {
 
     ensure_repo_rebuild_allowed "$BUILD_DIR/gpu-burn" "gpu-burn" "$BUILD_DIR/gpu-burn" || return 1
     in_dir "$BUILD_DIR/gpu-burn" bash -c "
+        set -euo pipefail
         make clean 2>/dev/null || true
         make -j$(nproc) COMPUTE='$compute_cap' CUDAPATH='$CUDA_HOME_DIR'
     " 2>&1 | tee -a "$LOG_FILE"
 }
 
-run_pytorch_stress_for_duration() {
+write_pytorch_stress_script() {
     local duration_s="$1"
-    local script="$BUILD_DIR/_gpu_stress.py"
-    ensure_build_dir_writable "writing stress helper" || return 1
+    local script="$2"
     cat > "$script" << PYEOF
 import torch, time, sys
 
@@ -1698,8 +1764,19 @@ while time.time() - start < DURATION:
         print(f"  {time.time()-start:.0f}s, {iters} iterations")
 print(f"Stress complete: {iters} iterations — no errors.")
 PYEOF
+}
+
+run_pytorch_stress_for_duration() {
+    local duration_s="$1"
+    if [ "$PYTORCH_READY" != true ] || [ ! -x "$PYTORCH_VENV/bin/python" ]; then
+        record_not_run "${RESULTS_STRESS_LABEL:-PyTorch fallback}" "PyTorch runtime unavailable"
+        return 77
+    fi
+    local script
+    script=$(mktemp "${TMPDIR:-/tmp}/gpu-fulltest-v2-stress.XXXXXX.py") || return 1
+    write_pytorch_stress_script "$duration_s" "$script"
     local rc=0
-    python3 "$script" 2>&1 | tee -a "$LOG_FILE" || rc=$?
+    "$PYTORCH_VENV/bin/python" "$script" 2>&1 | tee -a "$LOG_FILE" || rc=$?
     rm -f "$script"
     return $rc
 }
@@ -1711,12 +1788,15 @@ run_pytorch_stress() {
 start_gpu_stress_backend() {
     local label="$1"
     local duration_s="$2"
+    GPU_STRESS_BACKEND=""
+    GPU_STRESS_PID=""
 
     if [ "${STRESS_BACKEND:-}" = "gpu-fryer" ] && [ -f "$BUILD_DIR/gpu-fryer/gpu-fryer" ]; then
         log "  Using gpu-fryer (BF16, $((duration_s / 60)) min)"
         RESULTS_STRESS_LABEL="$label / gpu-fryer"
+        GPU_STRESS_BACKEND="gpu-fryer"
         "$BUILD_DIR/gpu-fryer/gpu-fryer" --use-bf16 "$duration_s" \
-            2>&1 | tee -a "$LOG_FILE" &
+            > >(tee -a "$LOG_FILE") 2>&1 &
         GPU_STRESS_PID=$!
         return 0
     fi
@@ -1727,8 +1807,9 @@ start_gpu_stress_backend() {
     if [ "${STRESS_BACKEND:-}" = "gpu-burn" ] && [ -f "$BUILD_DIR/gpu-burn/gpu-burn" ]; then
         log "  Using gpu-burn (FP64, $((duration_s / 60)) min)"
         RESULTS_STRESS_LABEL="$label / gpu-burn"
+        GPU_STRESS_BACKEND="gpu-burn"
         "$BUILD_DIR/gpu-burn/gpu-burn" -d -tc "$duration_s" \
-            2>&1 | tee -a "$LOG_FILE" &
+            > >(tee -a "$LOG_FILE") 2>&1 &
         GPU_STRESS_PID=$!
         return 0
     fi
@@ -1738,7 +1819,20 @@ start_gpu_stress_backend() {
 
     log "  gpu-fryer and gpu-burn unavailable — using PyTorch cuBLAS fallback."
     RESULTS_STRESS_LABEL="$label / PyTorch fallback"
-    run_pytorch_stress_for_duration "$duration_s" 2>&1 | tee -a "$LOG_FILE" &
+    if [ "$PYTORCH_READY" != true ] || [ ! -x "$PYTORCH_VENV/bin/python" ]; then
+        record_not_run "$RESULTS_STRESS_LABEL" "PyTorch runtime unavailable"
+        return 77
+    fi
+    local script
+    script=$(mktemp "${TMPDIR:-/tmp}/gpu-fulltest-v2-stress.XXXXXX.py") || return 1
+    write_pytorch_stress_script "$duration_s" "$script"
+    GPU_STRESS_BACKEND="pytorch"
+    (
+        "$PYTORCH_VENV/bin/python" "$script"
+        rc=$?
+        rm -f "$script"
+        exit "$rc"
+    ) > >(tee -a "$LOG_FILE") 2>&1 &
     GPU_STRESS_PID=$!
     return 0
 }
@@ -1775,7 +1869,7 @@ start_cpu_ram_stress() {
         --vm-keep \
         --timeout "${duration_min}m" \
         --metrics-brief \
-        2>&1 | tee -a "$LOG_FILE" &
+        > >(tee -a "$LOG_FILE") 2>&1 &
     CPU_RAM_STRESS_PID=$!
     return 0
 }
@@ -1819,9 +1913,17 @@ STRESS_FAILURE_SCAN_START_LINE=1
 stress_hard_failure_detected() {
     local start_line="${STRESS_FAILURE_SCAN_START_LINE:-1}"
     sed -n "${start_line},\$p" "$LOG_FILE" | grep -qiE \
-        'Throttling HW: true|Thermal HW: true|HW_Slowdown|HW_PowerBrake|CUDA error|illegal memory access|device-side assert|segmentation fault|SIGSEGV|NVRM: Xid|Xid \(PCI:|fallen off the bus|panic|core dumped|fatal error' \
+        'Throttling HW: true|Thermal HW: true|HW_Slowdown|HW_Thermal|HW_PowerBrake|FAULTY|errors: [1-9]|CUDA error|cuBLAS|illegal memory access|device-side assert|segmentation fault|SIGSEGV|NVRM: Xid|Xid \(PCI:|fallen off the bus|panic|core dumped|fatal error|Traceback \(most recent call last\)|ModuleNotFoundError|RuntimeError|OutOfMemoryError|error while loading shared libraries|cannot open shared object' \
         || return 1
     return 0
+}
+
+stress_is_soft_gpu_fryer_warning() {
+    [ "${GPU_STRESS_BACKEND:-}" = "gpu-fryer" ] || return 1
+    ! stress_hard_failure_detected || return 1
+    local start_line="${STRESS_FAILURE_SCAN_START_LINE:-1}"
+    sed -n "${start_line},\$p" "$LOG_FILE" | grep -qiE \
+        'gflops|tflops|flops|tdp|throttl|thermal|slowdown'
 }
 
 begin_stress_failure_scan() {
@@ -2158,7 +2260,11 @@ test_stress() {
 
     # Launch the burn tool in the background, monitor thermals alongside it,
     # then wait for it to finish and collect both the compute RC and thermal RC.
-    start_gpu_stress_backend "$label" "$BURN_DURATION" || return 1
+    local start_rc=0
+    start_gpu_stress_backend "$label" "$BURN_DURATION" || start_rc=$?
+    if [ "$start_rc" -ne 0 ]; then
+        return "$start_rc"
+    fi
     local burn_pid="$GPU_STRESS_PID"
 
     # Run thermal monitor alongside the burn; it exits when burn_pid dies
@@ -2167,20 +2273,17 @@ test_stress() {
     # Collect burn tool exit code
     wait "$burn_pid" 2>/dev/null || burn_rc=$?
 
-    # Fail if compute failed OR if thermal thresholds were crossed.
-    # gpu-fryer exits 1 when its internal Gflops health check fires even if
-    # thermals are fine — this is a known false positive on TDP-limited GPUs
-    # (e.g. RTX A4000 at 120W). Treat exit code 1 with clean thermals as a
-    # warning rather than a hard failure; only fail on thermal violations.
+    # Only downgrade non-zero exit when gpu-fryer hits its known TDP/Gflops
+    # performance warning with no hard errors or HW throttling.
     if [ "$burn_rc" -ne 0 ]; then
-        if stress_hard_failure_detected; then
-            log "  ERROR: Burn tool exited with code $burn_rc"
+        if stress_is_soft_gpu_fryer_warning; then
+            log "  WARN: gpu-fryer exited with code $burn_rc due to a TDP/Gflops performance warning."
+            log "  No hardware-crash or HW-throttle indicators detected — treating as remark only."
+            record_remark "Sustained Compute Stress: gpu-fryer TDP/Gflops performance warning only; treated as a remark."
+        else
+            log "  ERROR: Burn tool (${GPU_STRESS_BACKEND:-unknown}) exited with code $burn_rc"
             return 1
         fi
-
-        log "  WARN: Burn tool exited with code $burn_rc but only performance/thermal warnings were detected."
-        log "  No hardware-crash indicators detected — treating as remark only."
-        record_remark "Sustained Compute Stress: performance/thermal warning only (including SW thermal throttling); treated as a remark."
     fi
     if [ "$BURN_THERMAL_RC" -ne 0 ]; then
         log "  Compute: PASS  |  Thermals: WARNING (see summary above)"
@@ -2215,17 +2318,19 @@ test_node_stress() {
     if ! command -v stress-ng >/dev/null 2>&1; then
         record_not_run "$label" "stress-ng binary unavailable"
         log "  NOTE: stress-ng not found — node-wide stress is not being run."
-        return 0
+        return 77
     fi
 
     start_cpu_ram_stress "$duration_min" || return 1
     local cpu_ram_pid="$CPU_RAM_STRESS_PID"
 
-    start_gpu_stress_backend "$label" "$duration_s" || {
+    local start_rc=0
+    start_gpu_stress_backend "$label" "$duration_s" || start_rc=$?
+    if [ "$start_rc" -ne 0 ]; then
         kill "$cpu_ram_pid" 2>/dev/null || true
         wait "$cpu_ram_pid" 2>/dev/null || true
-        return 1
-    }
+        return "$start_rc"
+    fi
     local burn_pid="$GPU_STRESS_PID"
 
     # Monitor the GPU burn while CPU/RAM stress runs in parallel.
@@ -2238,14 +2343,14 @@ test_node_stress() {
     log_sensor_snapshot "Final sensors snapshot (if available):"
 
     if [ "$burn_rc" -ne 0 ]; then
-        if stress_hard_failure_detected; then
-            log "  ERROR: GPU stress backend exited with code $burn_rc"
+        if stress_is_soft_gpu_fryer_warning; then
+            log "  WARN: gpu-fryer exited with code $burn_rc due to a TDP/Gflops performance warning."
+            log "  No hardware-crash or HW-throttle indicators detected — treating as remark only."
+            record_remark "Node Stress: gpu-fryer TDP/Gflops performance warning only; treated as a remark."
+        else
+            log "  ERROR: GPU stress backend (${GPU_STRESS_BACKEND:-unknown}) exited with code $burn_rc"
             return 1
         fi
-
-        log "  WARN: GPU stress backend exited with code $burn_rc but only performance/thermal warnings were detected."
-        log "  No hardware-crash indicators detected — treating as remark only."
-        record_remark "Node Stress: performance/thermal warning only (including SW thermal throttling); treated as a remark."
     fi
 
     if [ "$cpu_ram_rc" -ne 0 ]; then
@@ -2289,7 +2394,7 @@ test_post_stress_recovery() {
     fi
 
     local gpu_count
-    gpu_count=$(nvidia-smi $SMI_FILTER -L 2>/dev/null | grep -c '^GPU' || true)
+    gpu_count=$(nvidia-smi $SMI_FILTER --query-gpu=uuid --format=csv,noheader 2>/dev/null | tr -d '\r' | grep -c '^GPU-' || true)
     if [ -z "$gpu_count" ] || [ "$gpu_count" -eq 0 ]; then
         log "  ERROR: nvidia-smi could not enumerate GPUs during recovery."
         return 1
@@ -2301,10 +2406,10 @@ test_post_stress_recovery() {
 
     if [ -n "$since_ts" ]; then
         if command -v journalctl >/dev/null 2>&1; then
-            local journal_cmd=(journalctl -k --since "@$since_ts")
+            local journal_cmd=(journalctl -k --no-pager --since "@$since_ts")
             local kernel_errors
             kernel_errors=$("${journal_cmd[@]}" 2>/dev/null \
-                | grep -Ei 'NVRM: Xid|Xid|fallen off the bus|GPU has fallen off the bus|PCIe Bus Error|nvrm.*error|nvidia.*error|segfault|fatal error|panic' \
+                | grep -Ei 'NVRM: Xid|Xid \(PCI:|fallen off the bus|GPU has fallen off the bus|PCIe Bus Error|nvrm.*error|nvidia.*error|segfault|fatal error|panic' \
                 | tail -40)
             if [ -n "$kernel_errors" ]; then
                 log "  ERROR: Kernel log showed recovery-window GPU errors:"
@@ -2344,11 +2449,11 @@ test_post_stress_recovery() {
 
         local issues=()
         local hard_issue=false
-        if [ "$throttle_decoded" != "Not Active" ]; then
+        if [ "$throttle_decoded" != "Not Active" ] && [ "$throttle_decoded" != "unknown" ]; then
             if echo "$throttle_decoded" | grep -q 'SW_Thermal'; then
                 issues+=("soft thermal throttle still active (${throttle_decoded})")
             fi
-            if echo "$throttle_decoded" | grep -Eq 'HW_Slowdown|HW_PowerBrake'; then
+            if echo "$throttle_decoded" | grep -Eq 'HW_Slowdown|HW_Thermal|HW_PowerBrake'; then
                 issues+=("hard throttle still active (${throttle_decoded})")
                 hard_issue=true
             fi
@@ -2399,7 +2504,7 @@ test_gpu_policy() {
     if [ "$configured" = false ]; then
         record_not_run "$label" "no GPU_POLICY_* thresholds configured"
         log "  NOTE: Set GPU_POLICY_REQUIRE_PERSISTENCE=1 and/or GPU_POLICY_MAX_IDLE_TEMP / GPU_POLICY_*_POWER_LIMIT_W to enable this test."
-        return 0
+        return 77
     fi
 
     log "  Policy mode        : $([ "$strict" = 1 ] && echo strict || echo advisory)"
@@ -2432,20 +2537,22 @@ test_gpu_policy() {
         if [ "$require_persistence" = 1 ] && [ "$persistence" != "Enabled" ]; then
             issues+=("persistence mode is ${persistence}")
         fi
-        if [ -n "$max_idle_temp" ] && awk -v val="$temp" -v max="$max_idle_temp" 'BEGIN { exit !(val > max) }'; then
+        if [ -n "$max_idle_temp" ] && [[ "$temp" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v val="$temp" -v max="$max_idle_temp" 'BEGIN { exit !(val + 0 > max + 0) }'; then
             issues+=("idle temp ${temp}°C > ${max_idle_temp}°C")
         fi
-        if [ -n "$min_power_limit" ] && awk -v val="$power_limit" -v min="$min_power_limit" 'BEGIN { exit !(val < min) }'; then
+        if [ -n "$min_power_limit" ] && [[ "$power_limit" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v val="$power_limit" -v min="$min_power_limit" 'BEGIN { exit !(val + 0 < min + 0) }'; then
             issues+=("power limit ${power_limit}W < ${min_power_limit}W")
         fi
-        if [ -n "$max_power_limit" ] && awk -v val="$power_limit" -v max="$max_power_limit" 'BEGIN { exit !(val > max) }'; then
+        if [ -n "$max_power_limit" ] && [[ "$power_limit" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v val="$power_limit" -v max="$max_power_limit" 'BEGIN { exit !(val + 0 > max + 0) }'; then
             issues+=("power limit ${power_limit}W > ${max_power_limit}W")
         fi
-        if [ "$throttle_decoded" != "Not Active" ]; then
-            if echo "$throttle_decoded" | grep -q 'SW_Thermal'; then
+        if [ "$throttle_decoded" != "Not Active" ] && [ "$throttle_decoded" != "unknown" ]; then
+            if echo "$throttle_decoded" | grep -Eq 'HW_Slowdown|HW_Thermal|HW_PowerBrake'; then
+                issues+=("hard throttle active (${throttle_decoded})")
+            elif echo "$throttle_decoded" | grep -q 'SW_Thermal'; then
                 issues+=("soft thermal throttle active (${throttle_decoded})")
             else
-                issues+=("hard throttle active (${throttle_decoded})")
+                issues+=("throttle active (${throttle_decoded})")
             fi
         fi
 

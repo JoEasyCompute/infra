@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT_DIR=$(cd "$(dirname "$0")/.." && pwd)
-source /dev/stdin <<< "$(awk '/^(amd_installed_packages|prepare_amd_upgrade|amd_driver_version|amd_reboot_required)\(\) *\{/ { copy=1 } copy { print } copy && /^\}$/ { copy=0 }' "$ROOT_DIR/install/amd-base-install.sh")"
-info() { :; }; warn() { :; }; success() { :; }
-error() { echo "$*" >&2; exit 1; }
 TEST_TMP=$(mktemp -d)
 trap 'rm -rf "$TEST_TMP"' EXIT
+awk '/^(amd_installed_packages|prepare_amd_upgrade|amd_driver_version|amd_reboot_required)\(\) *\{/ { copy=1 } copy { print } copy && /^\}$/ { copy=0 }' "$ROOT_DIR/install/amd-base-install.sh" > "$TEST_TMP/functions.sh"
+source "$TEST_TMP/functions.sh"
+info() { :; }; warn() { :; }; success() { :; }
+error() { echo "$*" >&2; exit 1; }
 AMD_REINSTALL_MARKER="$TEST_TMP/boot"
 ROCM_VERSION=10.0.0 NON_INTERACTIVE=true REPLACE_GPU_STACK=false
 dpkg-query() { printf '%s\n' "$FIXTURE"; }

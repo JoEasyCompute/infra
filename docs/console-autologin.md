@@ -20,7 +20,7 @@ By default, the script uses the invoking `sudo` user:
 - otherwise `logname`
 - or `--user <name>` if you want to override the detected account
 
-`root` autologin is intentionally not supported.
+`root` autologin is intentionally not supported. `--disable` and `--status` do not require `--user` when run as `root`.
 
 ## What It Changes
 

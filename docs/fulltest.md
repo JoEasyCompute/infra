@@ -221,7 +221,7 @@ Runs before any load is applied. Captures a per-GPU snapshot at idle covering pe
 **Driver version:** Logs the active driver version per GPU.
 
 **Fails if:**
-- Any GPU has an active hardware throttle reason at idle (HW_Slowdown, SW_Thermal, or HW_PowerBrake)
+- Any GPU has an active hardware throttle reason at idle (`HW_Slowdown`, `SW_Thermal`, `HW_Thermal`, or `HW_PowerBrake`)
 - Any GPU idle temperature exceeds 60°C
 
 **Notes:** `sw_power_cap` (bitmask `0x4`) at idle is normal power-saving clock-down — decoded and suppressed. Only real hardware fault bits trigger a warning.
@@ -348,10 +348,11 @@ Runs a 30-second GEMM workload and samples SM clock, memory clock, and throttle 
 
 | Reason | Meaning | Action |
 |---|---|---|
-| `HW_Slowdown` | Hardware thermal or power event | Check temps, PSU, power connectors |
-| `SW_Thermal` | GPU hit its temperature limit | Improve cooling or reduce power limit |
-| `HW_PowerBrake` | External power brake signal | Check PSU capacity and cable connections |
-| `sw_power_cap` | Normal idle clock-down | Ignored — not a problem |
+| `HW_Slowdown` | Hardware thermal or power event (`0x008`) | Check temps, PSU, power connectors |
+| `SW_Thermal` | GPU hit its software temperature limit (`0x020`) | Improve cooling or reduce power limit |
+| `HW_Thermal` | GPU hit its hardware thermal slowdown threshold (`0x040`) | Improve airflow, fans, or repaste |
+| `HW_PowerBrake` | External power brake signal (`0x080`) | Check PSU capacity and cable connections |
+| `sw_power_cap` | Normal idle clock-down (`0x004`) | Ignored — not a problem |
 
 ---
 
@@ -895,7 +896,7 @@ Rust is installed automatically via `rustup`. If `cargo` is still unavailable, t
 
 ### Stress FAIL with "Burn tool exited with code 1" on a power-capped card
 
-gpu-fryer exits 1 when its internal Gflops health check fires. That's a known false positive on TDP-limited or power-capped cards (an A4000, or a 5090 held at 450 W). On its own it is only a **remark**. It becomes a hard FAIL only if the stress window of the log also contains a hardware-crash sign: `HW_Slowdown`, `HW_PowerBrake`, `Throttling HW: true`, a CUDA error, or a real kernel Xid line.
+gpu-fryer exits 1 when its internal Gflops health check fires. That's a known false positive on TDP-limited or power-capped cards (an A4000, or a 5090 held at 450 W). Only `gpu-fryer`'s TDP/Gflops warning is softened to a **remark**; any non-zero exit from `gpu-burn` or PyTorch, or any stress window containing a hardware-crash sign (`HW_Slowdown`, `HW_Thermal`, `HW_PowerBrake`, `Throttling HW: true`, `FAULTY`, a CUDA/cuBLAS error, or a real kernel Xid line), is a hard FAIL.
 
 Until 2026-11-03, the crash check matched the bare word `Xid`, including this script's own power-anomaly advice ("...precursor to Xid 79..."). Any run that printed that advice turned the gpu-fryer remark into a FAIL. **Re-check older stress FAILs** whose log has the power-anomaly advice but no `NVRM: Xid` line: they may be false.
 

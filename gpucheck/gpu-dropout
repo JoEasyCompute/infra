@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -33,12 +34,20 @@ def read(path, default):
 
 
 def save(path, value):
-    temporary = path.with_suffix(".tmp")
-    with temporary.open("w") as stream:
-        json.dump(value, stream, sort_keys=True)
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.replace(path)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            json.dump(value, stream, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        raise
 
 
 def loss_event(event):
@@ -234,17 +243,15 @@ def counter_growth(samples, path):
     baseline = {}
     growth = {}
     for sample in samples:
-        current = {}
         for address in path:
             counters = dict(sample["pci"].get(address, {}).get("aer", {}))
             counters["NVIDIA replay"] = sample["gpus"].get(address, {}).get("replay")
             for name, count in counters.items():
-                if isinstance(count, int):
+                if isinstance(count, int) and not isinstance(count, bool):
                     key = (address, name)
-                    current[key] = count
                     if count > baseline.get(key, count):
                         growth[key] = growth.get(key, 0) + count - baseline[key]
-        baseline = current
+                    baseline[key] = count
     return [(device, name, delta) for (device, name), delta in sorted(growth.items())]
 
 
@@ -281,9 +288,20 @@ def record(state, interval, max_bytes):
             boot = now["boot"]
             if history and history[-1]["boot"] != boot:
                 previous = history[-1]["boot"]
-                data = journal(previous, since=history[-1]["time"])
-                if any(loss_event(event) for event in events_from(data, previous)):
-                    incident = bundle_for(previous, data, history, baseline)
+                prev_history = [item for item in history if item.get("boot") == previous]
+                shutdown_since = prev_history[max(0, len(prev_history) - 3)]["time"]
+                data = journal(previous, since=shutdown_since)
+                shutdown_events = [event for event in events_from(data, previous) if loss_event(event)]
+                already_archived = (
+                    (state / f"incident-{previous}-shutdown.json").exists()
+                    or (
+                        active.get("boot") == previous
+                        and bool(shutdown_events)
+                        and shutdown_events[-1] == active.get("last_event")
+                    )
+                )
+                if shutdown_events and not already_archived:
+                    incident = bundle_for(previous, data, prev_history, baseline)
                     save(state / f"incident-{previous}-shutdown.json", incident)
                 history = []
             history = (history + [now])[-40:]
@@ -297,11 +315,13 @@ def record(state, interval, max_bytes):
             lost = changes(baseline, now)
             found = [event for event in events_from(data, boot) if loss_event(event)]
             current = active.get("boot") == boot and active.get("until", 0) > time.time()
-            unseen = found and found[-1] != active.get("last_event")
-            if not current and (unseen or (lost and lost != active.get("lost"))):
+            prev_lost = active.get("lost") if active.get("boot") == boot else {}
+            prev_event = active.get("last_event") if active.get("boot") == boot else None
+            unseen = found and found[-1] != prev_event
+            if not current and (unseen or (lost and lost != prev_lost)):
                 active = {"boot": boot, "name": f"incident-{boot}-{time.time_ns()}.json",
                           "until": time.time() + interval * 3,
-                          "last_event": found[-1] if found else active.get("last_event"),
+                          "last_event": found[-1] if found else prev_event,
                           "lost": lost}
                 incident = bundle_for(boot, journal(boot, since=min(since, history[0]["time"])),
                                       history, baseline, lost)
@@ -325,6 +345,9 @@ def record(state, interval, max_bytes):
                         active["last_event"] = found[-1]
                     active["lost"] = lost
                     save(state / "active.json", active)
+            elif not lost and active.get("lost"):
+                active["lost"] = {}
+                save(state / "active.json", active)
             if now["driver_status"] == "ok" and now["gpus"] and not lost and not found:
                 save(state / "baseline.json", now)
             retain(state, max_bytes // 2)
@@ -366,15 +389,20 @@ def main():
         data = journal(args.boot, args.since or "-2h", args.until)
         boot = data.get("boot") or (now["boot"] if args.boot in ("0", now["boot"]) else args.boot)
         history = read(state / "rolling.json", [])
-        if boot == "-1" and history and history[-1]["boot"] != now["boot"]:
+        if not isinstance(history, list):
+            history = []
+        if boot == "-1" and history and isinstance(history[-1], dict) and history[-1].get("boot") != now["boot"]:
             boot = history[-1]["boot"]
-        history = [sample for sample in history if sample["boot"] == boot]
+        history = [sample for sample in history if isinstance(sample, dict) and sample.get("boot") == boot]
         archived = []
-        if re.fullmatch(r"[a-f0-9]{32}", boot):
-            archived = [read(path, {}) for path in sorted(state.glob(f"incident-{boot}-*.json"))]
+        if boot and re.fullmatch(r"[a-f0-9]{32}", boot):
+            archived = [item for item in (read(path, None) for path in sorted(state.glob(f"incident-{boot}-*.json")))
+                        if isinstance(item, dict) and isinstance(item.get("journal"), dict)]
         samples_by_time = {sample["time"]: sample for incident in archived
-                           for sample in incident.get("samples", []) if sample["boot"] == boot}
-        samples_by_time.update({sample["time"]: sample for sample in history})
+                           for sample in incident.get("samples", [])
+                           if isinstance(sample, dict) and sample.get("boot") == boot and "time" in sample}
+        samples_by_time.update({sample["time"]: sample for sample in history
+                                if isinstance(sample, dict) and "time" in sample})
         history = [samples_by_time[stamp] for stamp in sorted(samples_by_time)]
         baseline = read(state / "baseline.json", None)
         if boot == now["boot"]:
@@ -383,7 +411,8 @@ def main():
                               changes(baseline, now) if boot == now["boot"] else None)
         if not args.since and not args.until and archived:
             merged = {event.get("cursor") or (event["time"], event["message"]): event
-                      for source in [*archived, incident] for event in events_from(source["journal"], boot)}
+                      for source in [*archived, incident]
+                      for event in events_from(source.get("journal", {}), boot)}
             incident["journal"]["events"] = sorted(merged.values(), key=lambda event: event["time"])
             if boot != now["boot"]:
                 incident["baseline"] = archived[-1].get("baseline")

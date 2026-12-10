@@ -45,6 +45,7 @@ error()   { echo -e "${RED}[ERROR]${RESET} $*" >&2; }
 header()  { echo -e "\n${BOLD}${CYAN}==> $*${RESET}"; }
 
 usage() {
+    local rc="${1:-0}"
     cat <<EOF
 Usage: sudo $0 --to runpod|default [OPTIONS]
 
@@ -66,7 +67,7 @@ Examples:
   sudo $0 --to runpod --yes
   sudo $0 --to default --yes
 EOF
-    exit 0
+    exit "$rc"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -74,7 +75,7 @@ while [[ $# -gt 0 ]]; do
         --to)
             if [[ $# -lt 2 ]]; then
                 error "--to requires runpod or default"
-                usage
+                usage 1
             fi
             TO_LAYOUT="${2:-}"
             shift
@@ -83,8 +84,8 @@ while [[ $# -gt 0 ]]; do
         --dry-run) DRY_RUN=true ;;
         --no-start) NO_START=true ;;
         --status) SHOW_STATUS=true ;;
-        -h|--help) usage ;;
-        *) error "Unknown argument: $1"; usage ;;
+        -h|--help) usage 0 ;;
+        *) error "Unknown argument: $1"; usage 1 ;;
     esac
     shift
 done
@@ -165,30 +166,59 @@ backup_file() {
     info "Backup: ${backup}"
 }
 
+_strip_bind_subpath() {
+    printf '%s\n' "${1%%\[*}"
+}
+
+_fstab_target_is_bind() {
+    local target="$1" opts
+    opts=$(fstab_field_for_target "$target" 4)
+    [[ -n "$opts" && ",${opts}," == *,bind,* ]]
+}
+
 detect_layout() {
-    local docker_source containerd_source
-    docker_source=$(findmnt -n -o SOURCE --target "$DOCKER_MOUNTPOINT" 2>/dev/null || true)
-    containerd_source=$(findmnt -n -o SOURCE --target "$CONTAINERD_MOUNTPOINT" 2>/dev/null || true)
+    local rt_info="" docker_info="" containerd_info=""
+    local rt_src="" rt_fsroot="" docker_src="" docker_fsroot="" containerd_src="" containerd_fsroot=""
+
+    rt_info=$(findmnt -n -o SOURCE,FSROOT -M "$CONTAINER_RUNTIME_MOUNT" 2>/dev/null || true)
+    docker_info=$(findmnt -n -o SOURCE,FSROOT -M "$DOCKER_MOUNTPOINT" 2>/dev/null || true)
+    containerd_info=$(findmnt -n -o SOURCE,FSROOT -M "$CONTAINERD_MOUNTPOINT" 2>/dev/null || true)
+
+    if [[ -n "$rt_info" ]]; then read -r rt_src rt_fsroot <<< "$rt_info"; fi
+    if [[ -n "$docker_info" ]]; then read -r docker_src docker_fsroot <<< "$docker_info"; fi
+    if [[ -n "$containerd_info" ]]; then read -r containerd_src containerd_fsroot <<< "$containerd_info"; fi
+
+    local rt_dev docker_dev containerd_dev
+    rt_dev=$(_strip_bind_subpath "$rt_src")
+    docker_dev=$(_strip_bind_subpath "$docker_src")
+    containerd_dev=$(_strip_bind_subpath "$containerd_src")
 
     if mountpoint -q "$CONTAINER_RUNTIME_MOUNT" 2>/dev/null \
         && mountpoint -q "$DOCKER_MOUNTPOINT" 2>/dev/null \
         && mountpoint -q "$CONTAINERD_MOUNTPOINT" 2>/dev/null \
+        && [[ "$rt_fsroot" == "/" ]] \
+        && ! _fstab_target_is_bind "$CONTAINER_RUNTIME_MOUNT" \
+        && [[ -n "$rt_dev" && "$docker_dev" == "$rt_dev" && "$containerd_dev" == "$rt_dev" ]] \
+        && [[ "$docker_fsroot" == "/docker" && "$containerd_fsroot" == "/containerd" ]] \
         && [[ -d "$DEFAULT_DOCKER_DATA_DIR" ]] \
         && [[ -d "$DEFAULT_CONTAINERD_DATA_DIR" ]]; then
         echo "default"
         return 0
     fi
 
-    if mountpoint -q "$DOCKER_MOUNTPOINT" 2>/dev/null \
+    if ! mountpoint -q "$CONTAINER_RUNTIME_MOUNT" 2>/dev/null \
+        && mountpoint -q "$DOCKER_MOUNTPOINT" 2>/dev/null \
         && mountpoint -q "$CONTAINERD_MOUNTPOINT" 2>/dev/null \
+        && [[ "$docker_fsroot" == "/" ]] \
+        && ! _fstab_target_is_bind "$DOCKER_MOUNTPOINT" \
+        && [[ -n "$docker_dev" && "$containerd_dev" == "$docker_dev" ]] \
+        && [[ "$containerd_fsroot" == "/containerd" ]] \
         && [[ -d "$RUNPOD_CONTAINERD_DATA_DIR" ]]; then
-        if [[ "$containerd_source" == "$RUNPOD_CONTAINERD_DATA_DIR" || -n "$(fstab_line_for_target "$DOCKER_MOUNTPOINT")" ]]; then
-            echo "runpod"
-            return 0
-        fi
+        echo "runpod"
+        return 0
     fi
 
-    if [[ -n "$docker_source" || -n "$containerd_source" ]]; then
+    if [[ -n "$rt_info" || -n "$docker_info" || -n "$containerd_info" ]]; then
         echo "unknown"
     else
         echo "none"
@@ -203,7 +233,7 @@ show_status() {
     echo "Mounts:"
     for target in "$CONTAINER_RUNTIME_MOUNT" "$DOCKER_MOUNTPOINT" "$CONTAINERD_MOUNTPOINT"; do
         if mountpoint -q "$target" 2>/dev/null; then
-            echo "  ${target} <- $(findmnt -n -o SOURCE --target "$target" 2>/dev/null || echo '?')"
+            echo "  ${target} <- $(findmnt -n -o SOURCE -M "$target" 2>/dev/null || echo '?')"
         else
             echo "  ${target} <- (not mounted)"
         fi
@@ -230,7 +260,7 @@ PYEOF
 }
 
 stop_services() {
-    for svc in docker containerd; do
+    for svc in docker.socket docker containerd; do
         if systemctl is-active --quiet "$svc" 2>/dev/null; then
             run systemctl stop "$svc"
             info "Stopped ${svc}"
@@ -244,6 +274,10 @@ start_services() {
         run systemctl start "$svc"
         info "Started ${svc}"
     done
+    if systemctl is-enabled --quiet docker.socket 2>/dev/null; then
+        run systemctl start docker.socket
+        info "Started docker.socket"
+    fi
 }
 
 umount_if_mounted() {
@@ -288,9 +322,35 @@ PYEOF
     fi
 }
 
+validate_move_children() {
+    local src_dir="$1" dest_dir="$2"
+    shift 2
+
+    shopt -s dotglob nullglob
+    for path in "$src_dir"/*; do
+        local base skip=false
+        base=$(basename "$path")
+        for excluded in "$@"; do
+            if [[ "$base" == "$excluded" ]]; then
+                skip=true
+                break
+            fi
+        done
+        [[ "$skip" == true ]] && continue
+        if [[ -e "${dest_dir}/${base}" || -L "${dest_dir}/${base}" ]]; then
+            shopt -u dotglob nullglob
+            error "Refusing to overwrite existing target: ${dest_dir}/${base}"
+            exit 1
+        fi
+    done
+    shopt -u dotglob nullglob
+}
+
 move_children() {
     local src_dir="$1" dest_dir="$2"
     shift 2
+
+    validate_move_children "$src_dir" "$dest_dir" "$@"
 
     local moved=0
     local paths=()
@@ -305,10 +365,6 @@ move_children() {
             fi
         done
         [[ "$skip" == true ]] && continue
-        if [[ -e "${dest_dir}/${base}" || -L "${dest_dir}/${base}" ]]; then
-            error "Refusing to overwrite existing target: ${dest_dir}/${base}"
-            exit 1
-        fi
         paths+=("$path")
         moved=$((moved + 1))
     done
@@ -341,20 +397,24 @@ convert_default_to_runpod() {
     [[ -n "$dump" ]] || dump="0"
     [[ -n "$pass" ]] || pass="2"
 
+    if [[ ! -d "$DEFAULT_DOCKER_DATA_DIR" ]]; then
+        error "Docker data directory not found: ${DEFAULT_DOCKER_DATA_DIR}"
+        exit 1
+    fi
+    validate_move_children "$DEFAULT_DOCKER_DATA_DIR" "$CONTAINER_RUNTIME_MOUNT"
+
     confirm "Convert default storage layout to RunPod layout?" || { info "Aborted"; exit 0; }
     backup_file "$FSTAB"
     backup_file "$DAEMON_JSON"
     stop_services
 
-    if [[ ! -d "$DEFAULT_DOCKER_DATA_DIR" ]]; then
-        error "Docker data directory not found: ${DEFAULT_DOCKER_DATA_DIR}"
-        exit 1
-    fi
-    move_children "$DEFAULT_DOCKER_DATA_DIR" "$CONTAINER_RUNTIME_MOUNT"
-    run rmdir "$DEFAULT_DOCKER_DATA_DIR" 2>/dev/null || true
-
+    # Unmount bind mounts BEFORE rearranging/removing their source directories
     umount_if_mounted "$CONTAINERD_MOUNTPOINT"
     umount_if_mounted "$DOCKER_MOUNTPOINT"
+
+    move_children "$DEFAULT_DOCKER_DATA_DIR" "$CONTAINER_RUNTIME_MOUNT"
+    run rmdir "$DEFAULT_DOCKER_DATA_DIR"
+
     umount_if_mounted "$CONTAINER_RUNTIME_MOUNT"
 
     remove_fstab_target "$CONTAINER_RUNTIME_MOUNT"
@@ -362,6 +422,7 @@ convert_default_to_runpod() {
     remove_fstab_target "$CONTAINERD_MOUNTPOINT"
     append_fstab_line "${mount_spec}  ${DOCKER_MOUNTPOINT}  ${fs_type}  ${mount_opts}  ${dump}  ${pass}"
     append_fstab_line "${RUNPOD_CONTAINERD_DATA_DIR}  ${CONTAINERD_MOUNTPOINT}  none  bind,nofail  0  0"
+    run systemctl daemon-reload
 
     run mkdir -p "$DOCKER_MOUNTPOINT" "$CONTAINERD_MOUNTPOINT"
     run mount "$DOCKER_MOUNTPOINT"
@@ -388,11 +449,6 @@ convert_runpod_to_default() {
     [[ -n "$dump" ]] || dump="0"
     [[ -n "$pass" ]] || pass="2"
 
-    confirm "Convert RunPod storage layout to default layout?" || { info "Aborted"; exit 0; }
-    backup_file "$FSTAB"
-    backup_file "$DAEMON_JSON"
-    stop_services
-
     # Rearrange the mounted volume in place. Writing to the future mountpoint
     # would put Docker data on the host filesystem and hide it after remounting.
     local staged_docker_dir="${DOCKER_MOUNTPOINT}/docker"
@@ -400,10 +456,19 @@ convert_runpod_to_default() {
         error "Refusing to use existing staging directory: ${staged_docker_dir}"
         exit 1
     fi
+    validate_move_children "$DOCKER_MOUNTPOINT" "$staged_docker_dir" "containerd" "docker" "lost+found"
+
+    confirm "Convert RunPod storage layout to default layout?" || { info "Aborted"; exit 0; }
+    backup_file "$FSTAB"
+    backup_file "$DAEMON_JSON"
+    stop_services
+
+    # Unmount containerd bind mount BEFORE mutating the volume
+    umount_if_mounted "$CONTAINERD_MOUNTPOINT"
+
     move_children "$DOCKER_MOUNTPOINT" "$staged_docker_dir" "containerd" "docker" "lost+found"
     run mkdir -p "$RUNPOD_CONTAINERD_DATA_DIR"
 
-    umount_if_mounted "$CONTAINERD_MOUNTPOINT"
     umount_if_mounted "$DOCKER_MOUNTPOINT"
 
     remove_fstab_target "$CONTAINER_RUNTIME_MOUNT"
@@ -412,6 +477,7 @@ convert_runpod_to_default() {
     append_fstab_line "${mount_spec}  ${CONTAINER_RUNTIME_MOUNT}  ${fs_type}  ${mount_opts}  ${dump}  ${pass}"
     append_fstab_line "${DEFAULT_DOCKER_DATA_DIR}  ${DOCKER_MOUNTPOINT}  none  bind,nofail  0  0"
     append_fstab_line "${DEFAULT_CONTAINERD_DATA_DIR}  ${CONTAINERD_MOUNTPOINT}  none  bind,nofail  0  0"
+    run systemctl daemon-reload
 
     run mkdir -p "$CONTAINER_RUNTIME_MOUNT" "$DOCKER_MOUNTPOINT" "$CONTAINERD_MOUNTPOINT"
     run mount "$CONTAINER_RUNTIME_MOUNT"
@@ -433,8 +499,8 @@ fi
 
 case "$TO_LAYOUT" in
     runpod|default) ;;
-    "") error "Missing required --to runpod|default"; usage ;;
-    *) error "Invalid target layout: ${TO_LAYOUT}"; usage ;;
+    "") error "Missing required --to runpod|default"; usage 1 ;;
+    *) error "Invalid target layout: ${TO_LAYOUT}"; usage 1 ;;
 esac
 
 current_layout=$(detect_layout)

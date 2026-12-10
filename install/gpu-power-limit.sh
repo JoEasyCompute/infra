@@ -52,8 +52,8 @@ parse_gpu_limit() {
     local idx watts pos
 
     if [[ "$spec" =~ ^([0-9]+)[=:]([0-9]+)$ ]]; then
-        idx="${BASH_REMATCH[1]}"
-        watts="${BASH_REMATCH[2]}"
+        idx="$((10#${BASH_REMATCH[1]}))"
+        watts="$((10#${BASH_REMATCH[2]}))"
     else
         error "--gpu-limit requires INDEX:WATTS (e.g. --gpu-limit 0:350)"
         exit 1
@@ -91,7 +91,7 @@ while [[ $# -gt 0 ]]; do
                 error "--override requires a numeric wattage (e.g. --override 400)"
                 exit 1
             fi
-            OVERRIDE_WATTS="$2"
+            OVERRIDE_WATTS="$((10#$2))"
             shift 2
             ;;
         --gpu-limit)
@@ -142,14 +142,22 @@ if ! command -v "$NVIDIA_SMI" &>/dev/null; then
     exit 1
 fi
 
-GPU_COUNT=$("$NVIDIA_SMI" --query-gpu=name --format=csv,noheader 2>/dev/null | wc -l)
+if ! GPU_LIST_RAW=$("$NVIDIA_SMI" --query-gpu=name --format=csv,noheader 2>&1); then
+    error "Failed to query NVIDIA GPUs with ${NVIDIA_SMI}: ${GPU_LIST_RAW}"
+    exit 1
+fi
+GPU_COUNT=0
+while IFS= read -r gpu_line; do
+    gpu_line="${gpu_line//$'\r'/}"
+    [[ -n "${gpu_line//[[:space:]]/}" ]] && GPU_COUNT=$((GPU_COUNT + 1))
+done <<< "$GPU_LIST_RAW"
 if [[ "$GPU_COUNT" -eq 0 ]]; then
     error "No NVIDIA GPUs detected."
     exit 1
 fi
 
-for idx in "${PER_GPU_LIMIT_INDICES[@]}"; do
-    if (( idx >= GPU_COUNT )); then
+for idx in "${PER_GPU_LIMIT_INDICES[@]+"${PER_GPU_LIMIT_INDICES[@]}"}"; do
+    if (( 10#$idx >= GPU_COUNT )); then
         error "--gpu-limit references GPU ${idx}, but detected GPU indices are 0-$((GPU_COUNT - 1))."
         exit 1
     fi
@@ -199,20 +207,44 @@ if [[ "${#PER_GPU_LIMIT_INDICES[@]}" -gt 0 ]]; then
 fi
 
 # ─── Validate wattage against each GPU's min/max ─────────────────────────────
+if ! POWER_LIMIT_ROWS=$("$NVIDIA_SMI" --query-gpu=index,name,power.min_limit,power.max_limit \
+    --format=csv,noheader 2>&1); then
+    error "Failed to query GPU power limits from ${NVIDIA_SMI}: ${POWER_LIMIT_ROWS}"
+    exit 1
+fi
+
 VALIDATION_FAILED=false
+VALIDATED_COUNT=0
 while IFS=',' read -r idx _name min_raw max_raw; do
     idx="${idx// /}"
-    min="${min_raw// /}"; min="${min%.*}"; min="${min%W}"
-    max="${max_raw// /}"; max="${max%.*}"; max="${max%W}"
+    idx="${idx//$'\r'/}"
+    [[ -n "$idx" ]] || continue
+    if [[ ! "$idx" =~ ^[0-9]+$ ]]; then
+        error "Unexpected non-numeric GPU index from nvidia-smi: '${idx}'"
+        exit 1
+    fi
+    idx="$((10#$idx))"
+    min="${min_raw// /}"; min="${min//$'\r'/}"; min="${min%W}"; min="${min%.*}"
+    max="${max_raw// /}"; max="${max//$'\r'/}"; max="${max%W}"; max="${max%.*}"
+    if [[ ! "$min" =~ ^[0-9]+$ || ! "$max" =~ ^[0-9]+$ ]]; then
+        error "GPU ${idx}: could not read numeric power range from nvidia-smi (min='${min_raw// /}', max='${max_raw// /}')"
+        VALIDATION_FAILED=true
+        continue
+    fi
     limit="$(gpu_power_limit_for_index "$idx")"
-    if (( limit < min || limit > max )); then
+    if (( 10#$limit < 10#$min || 10#$limit > 10#$max )); then
         error "GPU ${idx}: ${limit}W is outside allowed range [${min}W – ${max}W]"
         VALIDATION_FAILED=true
     else
         success "GPU ${idx}: ${limit}W ✓  (allowed range: ${min}W – ${max}W)"
     fi
-done < <("$NVIDIA_SMI" --query-gpu=index,name,power.min_limit,power.max_limit \
-            --format=csv,noheader)
+    VALIDATED_COUNT=$((VALIDATED_COUNT + 1))
+done <<< "$POWER_LIMIT_ROWS"
+
+if [[ "$VALIDATED_COUNT" -eq 0 ]]; then
+    error "No GPU power limit rows returned by nvidia-smi."
+    exit 1
+fi
 
 if [[ "$VALIDATION_FAILED" == true ]]; then
     error "Power limit validation failed. Aborting."
@@ -227,12 +259,14 @@ for pos in "${!PER_GPU_LIMIT_INDICES[@]}"; do
 done
 
 if [[ "${#PER_GPU_LIMIT_INDICES[@]}" -gt 0 ]]; then
-    APPLY_POWER_LIMITS_BLOCK='while IFS= read -r gpu_idx; do
+    APPLY_POWER_LIMITS_BLOCK='gpu_indices=$("$NVIDIA_SMI" --query-gpu=index --format=csv,noheader,nounits | tr -d " \r")
+while IFS= read -r gpu_idx; do
+    [[ -n "$gpu_idx" ]] || continue
     case "$gpu_idx" in
 '"${PER_GPU_HELPER_BLOCK}"'        *) limit="$POWER_LIMIT" ;;
     esac
     "$NVIDIA_SMI" -i "$gpu_idx" -pl "$limit"
-done < <("$NVIDIA_SMI" --query-gpu=index --format=csv,noheader,nounits | tr -d " \r")
+done <<< "$gpu_indices"
 '
     SERVICE_DESCRIPTION="NVIDIA runtime policy (persistence + mixed GPU power caps; base ${POWER_LIMIT}W)"
 else
@@ -267,7 +301,7 @@ ${APPLY_POWER_LIMITS_BLOCK}
 
 SERVICE_CONTENT="[Unit]
 Description=${SERVICE_DESCRIPTION}
-After=multi-user.target systemd-udev-settle.service
+After=systemd-udev-settle.service
 Wants=systemd-udev-settle.service
 
 [Service]
@@ -300,7 +334,7 @@ if [[ "$DRY_RUN" == true ]]; then
 
     dryrun "No changes made."
     dryrun "To install, re-run as root:"
-    dryrun "  sudo $0 ${INSTALL_ARGS[*]}"
+    dryrun "  sudo $0${INSTALL_ARGS[*]:+ ${INSTALL_ARGS[*]}}"
     exit 0
 fi
 

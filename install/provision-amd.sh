@@ -27,6 +27,12 @@ LOG_MAX_RUNS=5
 
 SCRIPT_BASE_INSTALL="${PROVISION_DIR}/amd-base-install.sh"
 SCRIPT_DOCKER_INSTALL="${PROVISION_DIR}/docker-install.sh"
+AMD_REINSTALL_MARKER="/var/lib/amd-node-install/reinstall-boot-id"
+if [[ "${PROVISION_DIR}" == "/opt/provision-amd" ]]; then
+    DOCKER_STATE_FILE="/opt/provision/state/docker-install.state"
+else
+    DOCKER_STATE_FILE="${STATE_DIR}/docker-install.state"
+fi
 
 RESUME_SERVICE="provision-amd-resume"
 RESUME_SERVICE_FILE="/etc/systemd/system/${RESUME_SERVICE}.service"
@@ -62,6 +68,7 @@ RESUME=false
 SHOW_STATUS=false
 
 usage() {
+    local rc="${1:-0}"
     cat <<EOF
 Usage: sudo $0 [OPTIONS]
 
@@ -90,7 +97,7 @@ Examples:
   sudo $0 --freeze-gpu-stack
   sudo $0 --status
 EOF
-    exit 0
+    exit "${rc}"
 }
 
 # Saved configuration is data only: never source or evaluate it as shell code.
@@ -138,6 +145,10 @@ load_config() {
         error "Saved config has conflicting freeze/unfreeze options"
         exit 1
     fi
+    if [[ -n "$FORCE_VG" && -n "$FORCE_DISK" ]]; then
+        error "Saved config has conflicting --vg and --disk options"
+        exit 1
+    fi
 }
 
 save_config() {
@@ -151,31 +162,35 @@ save_config() {
 }
 
 parse_args() {
-    local freeze_arg=false unfreeze_arg=false
+    local freeze_arg=false unfreeze_arg=false vg_arg=false disk_arg=false
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --non-interactive) NON_INTERACTIVE=true ;;
             --with-compose)    WITH_COMPOSE=true ;;
             --vg)
                 [[ $# -ge 2 ]] && validate_config_value FORCE_VG "$2" && [[ -n "$2" ]] || { echo "Invalid or missing --vg value" >&2; exit 1; }
-                FORCE_VG="$2"; shift ;;
+                FORCE_VG="$2"; FORCE_DISK=""; vg_arg=true; shift ;;
             --disk)
                 [[ $# -ge 2 ]] && validate_config_value FORCE_DISK "$2" && [[ -n "$2" ]] || { echo "Invalid or missing --disk value" >&2; exit 1; }
-                FORCE_DISK="$2"; shift ;;
+                FORCE_DISK="$2"; FORCE_VG=""; disk_arg=true; shift ;;
             --runpod-storage-layout) RUNPOD_STORAGE_LAYOUT=true ;;
             --freeze-gpu-stack) FREEZE_GPU_STACK=true; UNFREEZE_GPU_STACK=false; freeze_arg=true ;;
             --unfreeze-gpu-stack) UNFREEZE_GPU_STACK=true; FREEZE_GPU_STACK=false; unfreeze_arg=true ;;
             --reset-state)     RESET_STATE=true ;;
             --resume)          RESUME=true ;;
             --status)          SHOW_STATUS=true ;;
-            -h|--help) usage ;;
-            *) echo -e "${RED}[ERROR]${RESET} Unknown argument: $1" >&2; usage ;;
+            -h|--help) usage 0 ;;
+            *) echo -e "${RED}[ERROR]${RESET} Unknown argument: $1" >&2; usage 1 ;;
         esac
         shift
     done
 
     if [[ "$freeze_arg" == true && "$unfreeze_arg" == true ]]; then
         echo -e "${RED}[ERROR]${RESET} --freeze-gpu-stack and --unfreeze-gpu-stack are mutually exclusive" >&2
+        exit 1
+    fi
+    if [[ "$vg_arg" == true && "$disk_arg" == true ]]; then
+        echo -e "${RED}[ERROR]${RESET} --vg and --disk are mutually exclusive" >&2
         exit 1
     fi
 }
@@ -200,21 +215,88 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
-mkdir -p "${LOG_DIR}" "${STATE_DIR}"
-if [[ "$SHOW_STATUS" == false ]]; then
-    if [[ -L "$STATE_DIR" || "$(stat -c '%u:%a' "$STATE_DIR")" != 0:* ]]; then
-        echo "State directory must be root-owned and not a symlink: ${STATE_DIR}" >&2
-        exit 1
+STAGES=(stage1_driver stage2_docker stage3_validation)
+
+state_get() {
+    grep "^${1}=" "${STATE_FILE}" 2>/dev/null | cut -d= -f2 || echo ""
+}
+
+state_set() {
+    [[ -f "$STATE_FILE" ]] && sed -i "/^${1}=/d" "$STATE_FILE"
+    echo "${1}=${2}" >> "$STATE_FILE"
+    _jlog "info" "$1" "state=${2}"
+}
+
+stage_done() { [[ "$(state_get "$1")" == "complete" ]]; }
+
+refresh_rocm_path() {
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
+    if [[ -f /etc/profile.d/rocm.sh ]]; then
+        # shellcheck disable=SC1091
+        source /etc/profile.d/rocm.sh || true
     fi
-    chmod 700 "$STATE_DIR"
+    local dir
+    for dir in /opt/rocm/core-10.0/bin /opt/rocm/bin; do
+        if [[ -d "$dir" && ":${PATH}:" != *":${dir}:"* ]]; then
+            export PATH="${PATH}:${dir}"
+        fi
+    done
+}
+
+# --status mode (read-only: before log rotation or appending run headers)
+if [[ "$SHOW_STATUS" == true ]]; then
+    echo -e "\n${BOLD}${CYAN}==> Provisioning Status${RESET}"
+    echo -e "${BOLD}Host:${RESET}  $(hostname -s)"
+    echo -e "${BOLD}Date:${RESET}  $(date)"
+    echo
+    for stage in "${STAGES[@]}"; do
+        local_status=$(state_get "$stage")
+        case "$local_status" in
+            complete) echo -e "  ${GREEN}✓${RESET} ${stage}: complete" ;;
+            running)  echo -e "  ${YELLOW}~${RESET} ${stage}: running" ;;
+            failed)   echo -e "  ${RED}✗${RESET} ${stage}: FAILED" ;;
+            pending_reinstall) echo -e "  ${YELLOW}~${RESET} ${stage}: pending reinstall after reboot" ;;
+            *)        echo -e "  ${CYAN}-${RESET} ${stage}: not started" ;;
+        esac
+    done
+    echo
+    docker_state_path=""
+    if [[ -f "${STATE_DIR}/docker-install.state" ]]; then
+        docker_state_path="${STATE_DIR}/docker-install.state"
+    elif [[ -f "${DOCKER_STATE_FILE}" ]]; then
+        docker_state_path="${DOCKER_STATE_FILE}"
+    fi
+    if [[ -n "${docker_state_path}" ]]; then
+        echo -e "${BOLD}Docker install phases:${RESET}"
+        while IFS='=' read -r k v; do
+            case "$v" in
+                complete) echo -e "  ${GREEN}✓${RESET} ${k}" ;;
+                failed)   echo -e "  ${RED}✗${RESET} ${k}: FAILED" ;;
+                running)  echo -e "  ${YELLOW}~${RESET} ${k}: running" ;;
+                *)        echo -e "  ${CYAN}-${RESET} ${k}" ;;
+            esac
+        done < "${docker_state_path}"
+    fi
+    echo
+    echo -e "${CYAN}[INFO]${RESET}  Log:      ${LOG_FILE}"
+    echo -e "${CYAN}[INFO]${RESET}  JSON log: ${JSONL_FILE}"
+    echo -e "${CYAN}[INFO]${RESET}  Pin helper: sudo ${PROVISION_DIR}/amd-stack-pin.sh --status"
+    exit 0
 fi
+
+mkdir -p "${LOG_DIR}" "${STATE_DIR}"
+if [[ -L "$STATE_DIR" || "$(stat -c '%u:%a' "$STATE_DIR")" != 0:* ]]; then
+    echo "State directory must be root-owned and not a symlink: ${STATE_DIR}" >&2
+    exit 1
+fi
+chmod 700 "$STATE_DIR"
 
 _rotate_log() {
     local logfile="$1" max_runs="$2"
     [[ -f "$logfile" ]] || return 0
     local delimiter="===== provision-amd.sh started"
     local run_count
-    run_count=$(grep -c "^${delimiter}" "$logfile" 2>/dev/null || echo 0)
+    run_count=$(grep -c "^${delimiter}" "$logfile" 2>/dev/null) || run_count=0
     if (( run_count >= max_runs )); then
         python3 - "$logfile" "$((max_runs - 1))" "$delimiter" <<'PYEOF'
 import sys
@@ -236,60 +318,15 @@ _rotate_log "$LOG_FILE" "$LOG_MAX_RUNS"
 echo "===== provision-amd.sh started at $(date) =====" >> "$LOG_FILE"
 _jlog "info" "INIT" "provision-amd.sh started (resume=${RESUME})"
 
-STAGES=(stage1_driver stage2_docker stage3_validation)
+refresh_rocm_path
 
-state_get() {
-    grep "^${1}=" "${STATE_FILE}" 2>/dev/null | cut -d= -f2 || echo ""
-}
-
-state_set() {
-    [[ -f "$STATE_FILE" ]] && sed -i "/^${1}=/d" "$STATE_FILE"
-    echo "${1}=${2}" >> "$STATE_FILE"
-    _jlog "info" "$1" "state=${2}"
-}
-
-stage_done() { [[ "$(state_get "$1")" == "complete" ]]; }
-
-if [[ "$RESET_STATE" == true && "$SHOW_STATUS" == false ]]; then
+if [[ "$RESET_STATE" == true ]]; then
     rm -f "$CONFIG_FILE"
-    rm -f "$STATE_FILE" "${STATE_DIR}/docker-install.state" "${STATE_DIR}/.provision_complete"
+    rm -f "$STATE_FILE" "${STATE_DIR}/docker-install.state" "${DOCKER_STATE_FILE}" "${STATE_DIR}/.provision_complete"
     if [[ -f "${RESUME_SERVICE_FILE}" ]]; then
         systemctl enable "${RESUME_SERVICE}.service" 2>/dev/null || true
     fi
     info "All state cleared — provisioning will restart from stage1"
-fi
-
-if [[ "$SHOW_STATUS" == true ]]; then
-    header "Provisioning Status"
-    echo -e "${BOLD}Host:${RESET}  $(hostname -s)"
-    echo -e "${BOLD}Date:${RESET}  $(date)"
-    echo
-    for stage in "${STAGES[@]}"; do
-        local_status=$(state_get "$stage")
-        case "$local_status" in
-            complete) echo -e "  ${GREEN}✓${RESET} ${stage}: complete" ;;
-            running)  echo -e "  ${YELLOW}~${RESET} ${stage}: running" ;;
-            failed)   echo -e "  ${RED}✗${RESET} ${stage}: FAILED" ;;
-            *)        echo -e "  ${CYAN}-${RESET} ${stage}: not started" ;;
-        esac
-    done
-    echo
-    if [[ -f "${STATE_DIR}/docker-install.state" ]]; then
-        echo -e "${BOLD}Docker install phases:${RESET}"
-        while IFS='=' read -r k v; do
-            case "$v" in
-                complete) echo -e "  ${GREEN}✓${RESET} ${k}" ;;
-                failed)   echo -e "  ${RED}✗${RESET} ${k}: FAILED" ;;
-                running)  echo -e "  ${YELLOW}~${RESET} ${k}: running" ;;
-                *)        echo -e "  ${CYAN}-${RESET} ${k}" ;;
-            esac
-        done < "${STATE_DIR}/docker-install.state"
-    fi
-    echo
-    info "Log:      ${LOG_FILE}"
-    info "JSON log: ${JSONL_FILE}"
-    info "Pin helper: sudo ${PROVISION_DIR}/amd-stack-pin.sh --status"
-    exit 0
 fi
 
 # Restore saved choices for automatic and manual continuations; explicit flags win.
@@ -421,7 +458,7 @@ validate_amd_stack() {
         (( failures++ ))
     fi
 
-    if command -v rocm-bandwidth-test &>/dev/null || [[ -x /opt/rocm/bin/rocm-bandwidth-test ]]; then
+    if command -v rocm-bandwidth-test &>/dev/null || [[ -x /opt/rocm/core-10.0/bin/rocm-bandwidth-test ]] || [[ -x /opt/rocm/bin/rocm-bandwidth-test ]]; then
         success "rocm-bandwidth-test available"
     else
         warn "rocm-bandwidth-test not found"
@@ -437,16 +474,58 @@ validate_amd_stack() {
     return $(( failures == 0 ? 0 : 1 ))
 }
 
+amd_driver_reboot_needed() {
+    if ! (command -v rocm-smi &>/dev/null && rocm-smi &>/dev/null 2>&1); then
+        return 0
+    fi
+    if [[ -r /sys/module/amdgpu/version ]] && command -v modinfo &>/dev/null; then
+        local loaded disk
+        read -r loaded < /sys/module/amdgpu/version || loaded=""
+        disk=$(modinfo -F version amdgpu 2>/dev/null) || disk=""
+        if [[ -n "$disk" && "$loaded" != "$disk" ]]; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+verify_bind_mount() {
+    local target="$1" expected="$2"
+    local target_id expected_id
+    target_id=$(stat -c '%d:%i' "$target" 2>/dev/null) || return 1
+    expected_id=$(stat -c '%d:%i' "$expected" 2>/dev/null) || return 1
+    [[ -n "$target_id" && "$target_id" == "$expected_id" ]]
+}
+
 CURRENT_STAGE="stage1_driver"
 if ! stage_done "stage1_driver"; then
-    run_stage "stage1_driver" "AMDGPU + ROCm Install" "$SCRIPT_BASE_INSTALL" "$BASE_ARGS"
-    if ! (command -v rocm-smi &>/dev/null && rocm-smi &>/dev/null 2>&1); then
+    header "Stage: AMDGPU + ROCm Install"
+    state_set "stage1_driver" "running"
+    # shellcheck disable=SC2086
+    if bash "$SCRIPT_BASE_INSTALL" $BASE_ARGS; then
+        if [[ -f "${AMD_REINSTALL_MARKER}" ]]; then
+            state_set "stage1_driver" "pending_reinstall"
+            do_reboot "AMDGPU/ROCm cleanup complete — reboot required before reinstalling GPU stack"
+        fi
+        state_set "stage1_driver" "complete"
+        success "Stage stage1_driver complete"
+    else
+        state_set "stage1_driver" "failed"
+        error "Stage stage1_driver FAILED"
+        error "Resume with: sudo ${PROVISION_DIR}/provision-amd.sh --resume"
+        error "Or start over with: sudo ${PROVISION_DIR}/provision-amd.sh --reset-state"
+        exit 1
+    fi
+
+    refresh_rocm_path
+    if amd_driver_reboot_needed; then
         do_reboot "AMDGPU/ROCm installed — reboot required to load kernel module"
     fi
 fi
 
 CURRENT_STAGE="stage2_docker"
 if ! stage_done "stage2_docker"; then
+    refresh_rocm_path
     if ! (command -v rocm-smi &>/dev/null && rocm-smi &>/dev/null 2>&1); then
         error "AMDGPU driver not loaded — did stage1 reboot complete?"
         error "If you rebooted manually, re-run: sudo ${PROVISION_DIR}/provision-amd.sh --resume"
@@ -457,40 +536,45 @@ if ! stage_done "stage2_docker"; then
 
     if [[ "$RUNPOD_STORAGE_LAYOUT" == true ]]; then
         if ! mountpoint -q /var/lib/docker 2>/dev/null; then
+            state_set "stage2_docker" "failed"
             error "  /var/lib/docker is not a mountpoint — RunPod storage layout failed"
             exit 1
         fi
         success "Container runtime volume mounted: $(df -h /var/lib/docker | awk 'NR==2{print $2" total, "$4" free"}')"
 
         if ! mountpoint -q /var/lib/containerd 2>/dev/null; then
+            state_set "stage2_docker" "failed"
             error "  /var/lib/containerd is not a mountpoint — RunPod storage layout failed"
             exit 1
         fi
-        src=$(findmnt -n -o SOURCE --target /var/lib/containerd 2>/dev/null || true)
         expected="/var/lib/docker/containerd"
-        if [[ "$src" != "$expected" ]]; then
-            error "  /var/lib/containerd source mismatch — expected ${expected}, got ${src:-'(unknown)'}"
+        if ! verify_bind_mount /var/lib/containerd "$expected"; then
+            src=$(findmnt -n -o SOURCE --target /var/lib/containerd 2>/dev/null || true)
+            state_set "stage2_docker" "failed"
+            error "  /var/lib/containerd source mismatch — expected bind mount of ${expected}, got ${src:-'(unknown)'}"
             exit 1
         fi
         success "  /var/lib/docker mounted as runtime volume"
-        success "  /var/lib/containerd bind-mounted from ${src}"
+        success "  /var/lib/containerd bind-mounted from ${expected}"
     elif mountpoint -q /data/container-runtime 2>/dev/null; then
         success "Container runtime volume mounted: $(df -h /data/container-runtime | awk 'NR==2{print $2" total, "$4" free"}')"
         for link in /var/lib/docker /var/lib/containerd; do
             if ! mountpoint -q "$link" 2>/dev/null; then
+                state_set "stage2_docker" "failed"
                 error "  ${link} is not a mountpoint — DISK_SETUP may have failed mid-run"
                 exit 1
             fi
-            src=$(findmnt -n -o SOURCE --target "$link" 2>/dev/null || true)
             case "$link" in
                 /var/lib/docker) expected="/data/container-runtime/docker" ;;
                 /var/lib/containerd) expected="/data/container-runtime/containerd" ;;
             esac
-            if [[ "$src" != "$expected" ]]; then
-                error "  ${link} source mismatch — expected ${expected}, got ${src:-'(unknown)'}"
+            if ! verify_bind_mount "$link" "$expected"; then
+                src=$(findmnt -n -o SOURCE --target "$link" 2>/dev/null || true)
+                state_set "stage2_docker" "failed"
+                error "  ${link} source mismatch — expected bind mount of ${expected}, got ${src:-'(unknown)'}"
                 exit 1
             fi
-            success "  ${link} bind-mounted from ${src}"
+            success "  ${link} bind-mounted from ${expected}"
         done
     else
         warn "No dedicated volume at /data/container-runtime — container runtime is on root"

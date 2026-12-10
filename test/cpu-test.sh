@@ -51,7 +51,7 @@ Examples:
   ./test/cpu-test.sh --status
   ./test/cpu-test.sh --reset-status
 EOF
-    exit 0
+    exit "${1:-0}"
 }
 
 append_log() {
@@ -141,7 +141,7 @@ resolve_targets() {
 
     mapfile -t socket_ids < <(
         printf '%s\n' "${cpu_socket_lines[@]}" \
-            | awk -F, '{print $2}' \
+            | awk -F, '{ s = $2; gsub(/[[:space:]]/, "", s); if (s !~ /^[0-9]+$/) s = 0; print s }' \
             | sort -n -u
     )
     SOCKETS="${#socket_ids[@]}"
@@ -149,6 +149,8 @@ resolve_targets() {
     for line in "${cpu_socket_lines[@]}"; do
         IFS=, read -r cpu socket <<< "$line"
         [[ "$cpu" =~ ^[0-9]+$ ]] || continue
+        socket="${socket//[[:space:]]/}"
+        [[ "$socket" =~ ^[0-9]+$ ]] || socket=0
         if [[ -n "${socket_cpus[$socket]:-}" ]]; then
             socket_cpus[$socket]="${socket_cpus[$socket]},${cpu}"
         else
@@ -230,17 +232,17 @@ resolve_targets() {
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --mode) MODE="${2:-}"; shift 2 ;;
-        --granularity) GRANULARITY="${2:-}"; shift 2 ;;
-        --time) STRESS_TIME="${2:-}"; shift 2 ;;
-        --method) CPU_METHOD="${2:-}"; shift 2 ;;
-        --run-dir) RUN_DIR="${2:-}"; shift 2 ;;
+        --mode) [[ $# -ge 2 ]] || { echo "Error: --mode requires a value" >&2; exit 1; }; MODE="$2"; shift 2 ;;
+        --granularity) [[ $# -ge 2 ]] || { echo "Error: --granularity requires a value" >&2; exit 1; }; GRANULARITY="$2"; shift 2 ;;
+        --time) [[ $# -ge 2 ]] || { echo "Error: --time requires a value" >&2; exit 1; }; STRESS_TIME="$2"; shift 2 ;;
+        --method) [[ $# -ge 2 ]] || { echo "Error: --method requires a value" >&2; exit 1; }; CPU_METHOD="$2"; shift 2 ;;
+        --run-dir) [[ $# -ge 2 ]] || { echo "Error: --run-dir requires a value" >&2; exit 1; }; RUN_DIR="$2"; shift 2 ;;
         --reset-state) RESET_STATE=true; shift ;;
         --reset-status) RESET_STATUS_ONLY=true; shift ;;
         --status) STATUS_ONLY=true; shift ;;
         --temp) ENABLE_TEMP=true; shift ;;
-        -h|--help) usage ;;
-        *) echo "Unknown option: $1" >&2; usage ;;
+        -h|--help) usage 0 ;;
+        *) echo "Unknown option: $1" >&2; usage 1 ;;
     esac
 done
 
@@ -309,7 +311,11 @@ if [[ "$RESET_STATE" == true ]]; then
     rm -f "$PROGRESS_FILE" "$SUMMARY_FILE"
 fi
 
-: > "$LOG_FILE"
+if [[ "$RESET_STATE" == true || ! -f "$PROGRESS_FILE" ]]; then
+    : > "$LOG_FILE"
+else
+    touch "$LOG_FILE"
+fi
 
 if ! command -v stress-ng &>/dev/null; then
     echo "Error: stress-ng is not installed!" >&2
@@ -340,12 +346,17 @@ fi
 
 START_INDEX=0
 if [[ -n "$RESUME_TARGET" ]]; then
+    RESUME_FOUND=false
     for idx in "${!TARGET_LABELS[@]}"; do
         if [[ "${TARGET_LABELS[$idx]}" == "$RESUME_TARGET" ]]; then
             START_INDEX="$idx"
+            RESUME_FOUND=true
             break
         fi
     done
+    if [[ "$RESUME_FOUND" == false ]]; then
+        append_log "Warning: saved resume target '$RESUME_TARGET' not found in current targets (${TARGET_LABELS[*]}); starting from beginning"
+    fi
 fi
 
 for (( idx=START_INDEX; idx<${#TARGET_LABELS[@]}; idx++ )); do
@@ -380,10 +391,12 @@ for (( idx=START_INDEX; idx<${#TARGET_LABELS[@]}; idx++ )); do
     fi
 
     if "${stress_cmd[@]}" 2>&1 | tee -a "$LOG_FILE"; then
+        TIMESTAMP="$(date '+%Y-%m-%d %H:%M:%S')"
         append_log "[$TIMESTAMP] ${target_label} → OK"
         PASS_COUNT=$((PASS_COUNT + 1))
         write_summary "$target_label" "pass" "$cpuset"
     else
+        TIMESTAMP="$(date '+%Y-%m-%d %H:%M:%S')"
         append_log "[$TIMESTAMP] ${target_label} → FAILED!"
         FAIL_COUNT=$((FAIL_COUNT + 1))
         write_summary "$target_label" "fail" "$cpuset"
@@ -393,8 +406,14 @@ for (( idx=START_INDEX; idx<${#TARGET_LABELS[@]}; idx++ )); do
 done
 
 rm -f "$PROGRESS_FILE"
-write_summary "complete" "done" "n/a"
+TIMESTAMP="$(date '+%Y-%m-%d %H:%M:%S')"
+if [[ "$FAIL_COUNT" -gt 0 ]]; then
+    write_summary "complete" "failed" "n/a"
+else
+    write_summary "complete" "done" "n/a"
+fi
 flush_run_state
 append_log "[$TIMESTAMP] Test completed for targets: ${TARGET_LABELS[*]}"
 append_log "Summary: ${SUMMARY_FILE}"
 append_log "Full log: $LOG_FILE"
+[[ "$FAIL_COUNT" -eq 0 ]]

@@ -57,7 +57,7 @@ for scenario in fresh small_root full_root loop small_loop existing wrong_fs wro
     fi
     echo "PASS $scenario"
 done
-for scenario in valid wrong_fs no_ftype wrong_uuid bind_root no_quota; do
+for scenario in valid wrong_fs no_ftype wrong_uuid bind_root no_quota not_mounted; do
     status=0
     (
         source "$TMP/functions"
@@ -69,7 +69,7 @@ for scenario in valid wrong_fs no_ftype wrong_uuid bind_root no_quota; do
             else echo test-uuid; fi
         }
         xfs_info() { if [[ "$scenario" == no_ftype ]]; then echo ftype=0; else echo 'naming =version 2 ftype=1'; fi; }
-        mountpoint() { return 0; }
+        mountpoint() { [[ "$scenario" != not_mounted ]]; }
         findmnt() {
             case "$*" in
                 *UUID*) if [[ "$scenario" == wrong_uuid ]]; then echo other; else echo test-uuid; fi ;;
@@ -77,7 +77,11 @@ for scenario in valid wrong_fs no_ftype wrong_uuid bind_root no_quota; do
                 *OPTIONS*) if [[ "$scenario" == no_quota ]]; then echo rw,noatime; else echo rw,prjquota; fi ;;
             esac
         }
-        _runpod_verify_volume /dev/mock/docker-lv
+        if [[ "$scenario" == not_mounted ]]; then
+            _runpod_verify_volume /dev/mock/docker-lv true
+        else
+            _runpod_verify_volume /dev/mock/docker-lv
+        fi
     ) || status=$?
     if [[ "$scenario" == valid ]]; then [[ $status == 0 ]]; else [[ $status != 0 ]]; fi
     echo "PASS verify_$scenario"

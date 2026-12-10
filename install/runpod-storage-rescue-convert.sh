@@ -182,6 +182,24 @@ assert_independent_devices() {
     done <<< "$backup_ancestors"
 }
 
+assert_linear_segments() {
+    local segments="$1"
+    awk 'NF { if ($1 != "linear") exit 1; n++ } END { if (n < 1) exit 1 }' <<< "$segments" ||
+        fail "Only a simple linear root LV is supported"
+}
+
+verify_target_fstab() {
+    local root_mnt="$1"
+    local fstab="$root_mnt/etc/fstab"
+    [[ -f "$fstab" ]] || fail "Missing fstab at ${fstab}"
+    findmnt --tab-file "$fstab" >/dev/null || fail "Invalid fstab syntax in ${fstab}"
+    local target
+    for target in /var/lib/docker /var/lib/containerd; do
+        [[ -d "${root_mnt}${target}" ]] || fail "Missing mountpoint directory ${root_mnt}${target}"
+        findmnt --tab-file "$fstab" -n -M "$target" >/dev/null || fail "Missing fstab entry for ${target} in ${fstab}"
+    done
+}
+
 convert_offline() {
     assert_offline
     [[ -z "$(swapon --show=NAME --noheadings)" ]] || fail "Disable swap in rescue before conversion"
@@ -189,7 +207,7 @@ convert_offline() {
     count=$(lvs --noheadings -o lv_name "$VG" | awk 'NF {n++} END {print n+0}')
     [[ "$count" == 1 ]] || fail "Expected a root-only VG; additional LVs need manual planning"
     segments=$(lvs --noheadings -o segtype "$ROOT_LV")
-    [[ "${segments//[[:space:]]/}" == linear ]] || fail "Only a simple linear root LV is supported"
+    assert_linear_segments "$segments"
     root_bytes=$(lvs --noheadings --units b --nosuffix -o lv_size "$ROOT_LV")
     awk 'NF==1 && $1 ~ /^[0-9]+([.][0-9]+)?$/ && $1 > 537944653824 {ok=1} END {exit !ok}' <<< "$root_bytes" ||
         fail "Root must be larger than 501 GiB; this is a full-root loop-image converter"
@@ -270,7 +288,7 @@ PY
     [[ -n "$uuid" ]] || fail "New docker-lv has no UUID"
     mkdir -p "$ROOT_MNT/var/lib/docker" "$ROOT_MNT/var/lib/containerd"
     patch_boot_config "$ROOT_MNT" "$uuid"
-    findmnt --verify --tab-file "$ROOT_MNT/etc/fstab" --target-prefix "$ROOT_MNT"
+    verify_target_fstab "$ROOT_MNT"
     sync
     touch "$BACKUP/CONVERSION-COMPLETE"
     info "Conversion complete. External backup retained at ${BACKUP}"

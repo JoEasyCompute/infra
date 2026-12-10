@@ -72,17 +72,20 @@ apt-get -s install --reinstall hostname 2>&1 | grep -i sync-esp
 
 ## How it works
 
-- **`sync-esp.sh`** finds every ESP on the system by partition type GUID,
-  skips the currently mounted one, and rsyncs the live ESP to each.
-  Idempotent; uses `flock` to prevent concurrent runs.
+- **`sync-esp.sh`** acquires `flock` before registering its cleanup trap,
+  finds every ESP on the system by partition type GUID, skips the currently
+  mounted one (handling `x-systemd.automount` cleanly), and replicates the
+  live FAT32 ESP with `rsync -rt --delete --modify-window=1`.
 - **The apt hook** invokes `sync-esp.sh` after every dpkg operation, so
   any update to `grub-efi-amd64-signed`, `shim-signed`, etc. is mirrored
   to standby ESPs immediately.
 - **The systemd timer** runs `sync-esp.sh` weekly as a belt-and-braces
   catch for anything the apt hook missed (e.g. a manual `grub-install`).
 - **`setup-esp-redundancy.sh`** is the one-time bootstrap that both
-  populates the standby ESPs and registers them with UEFI firmware via
-  `efibootmgr`.
+  populates the standby ESPs (using FAT32-safe `rsync` and safe `rmdir`
+  cleanup) and registers missing partitions with UEFI firmware via
+  `efibootmgr` (checking partition PARTUUIDs so replacement drives after
+  failover are registered).
 
 ## Failure drill
 

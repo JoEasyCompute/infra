@@ -1,11 +1,13 @@
 """Fixture checks for incident correlation and inventory loss."""
 import contextlib
 import io
+import json
 from pathlib import Path
 import runpy
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 GPUCHECK = Path(__file__).resolve().parents[1] / "gpucheck"
 sys.path.insert(0, str(GPUCHECK))
@@ -160,6 +162,171 @@ class ReportTest(unittest.TestCase):
     def test_coverage_lines(self):
         lines = CLI["coverage_lines"]({GPU: {"status": "active", "evidence": "bound"}})
         self.assertEqual(lines, [f"  {GPU} active: bound"])
+
+    def test_probe_tempfile_error_not_treated_as_missing(self):
+        with patch.object(collect.tempfile, "TemporaryFile", side_effect=FileNotFoundError("/tmp read-only")):
+            status, detail = collect.probe(["echo", "hi"])
+        self.assertEqual(status, "error")
+        self.assertIn("/tmp read-only", detail)
+        with patch.object(collect.subprocess, "run", side_effect=FileNotFoundError("no such binary")):
+            status, detail = collect.probe(["__nonexistent_gpu_dropout_probe_cmd__"])
+        self.assertEqual(status, "missing")
+        self.assertEqual(detail, "")
+
+    def test_osc_state_grep_fallback_and_truncated_cache(self):
+        collect._OSC_CACHE.clear()
+        calls = []
+
+        def fake_probe(args, timeout=8, limit=2 * 1024 * 1024):
+            calls.append(args)
+            if "--grep=_OSC" in args:
+                return "error", "journalctl: unrecognized option '--grep'"
+            return "truncated", "no osc lines here"
+
+        with patch.object(collect, "probe", fake_probe), \
+                patch.object(collect, "read", return_value="btime 1700000000\n"):
+            self.assertIsNone(collect.osc_state("boot-trunc"))
+            self.assertNotIn("boot-trunc", collect._OSC_CACHE)
+            self.assertTrue(any("--grep=_OSC" in cmd for cmd in calls))
+            self.assertTrue(any("--until" in cmd for cmd in calls))
+
+        def ok_probe(args, timeout=8, limit=2 * 1024 * 1024):
+            return "ok", "acpi PNP0A08:00: _OSC: OS now controls [AER PME]"
+
+        with patch.object(collect, "probe", ok_probe):
+            res = collect.osc_state("boot-trunc")
+            self.assertEqual(res["granted"], ["AER", "PME"])
+            self.assertIn("boot-trunc", collect._OSC_CACHE)
+
+    def test_device_info_resolves_physical_slot_from_pci_slots(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            dev = root / "devices" / GPU
+            dev.mkdir(parents=True)
+            slots = root / "slots"
+            (slots / "SLOT_4").mkdir(parents=True)
+            (slots / "SLOT_4" / "address").write_text("0000:01:00\n")
+            with patch.object(collect, "PCI_SLOTS", slots):
+                info = collect.device_info(dev)
+            self.assertEqual(info["slot"], "SLOT_4")
+
+            # Fallback to device/physical_slot when /sys/bus/pci/slots has no match
+            (slots / "SLOT_4" / "address").write_text("0000:99:00\n")
+            (dev / "physical_slot").write_text("FALLBACK_SLOT\n")
+            with patch.object(collect, "PCI_SLOTS", slots):
+                info = collect.device_info(dev)
+            self.assertEqual(info["slot"], "FALLBACK_SLOT")
+
+    def test_counter_growth_preserves_delta_across_driver_timeout(self):
+        samples = [
+            sample(gpus={GPU: {"uuid": "GPU-fixture", "replay": 10}}),
+            sample(gpus={}, driver_status="timeout"),
+            sample(gpus={GPU: {"uuid": "GPU-fixture", "replay": 15}}),
+        ]
+        self.assertEqual(CLI["counter_growth"](samples, {GPU}), [(GPU, "NVIDIA replay", 5)])
+
+    def test_save_is_atomic_and_leaves_no_tmp_files(self):
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / "baseline.json"
+            CLI["save"](target, {"ok": True})
+            self.assertEqual(json.loads(target.read_text()), {"ok": True})
+            self.assertEqual(list(Path(directory).glob("*.tmp")), [])
+
+    def test_diagnose_ignores_corrupt_archived_incidents(self):
+        boot_id = "a" * 32
+        with TemporaryDirectory() as directory:
+            state = Path(directory)
+            (state / f"incident-{boot_id}-1.json").write_text("{corrupt")
+            (state / f"incident-{boot_id}-2.json").write_text(json.dumps({"version": 1}))
+            (state / f"incident-{boot_id}-3.json").write_text(json.dumps({
+                "version": 1,
+                "boot": boot_id,
+                "journal": {"status": "ok", "events": [
+                    {"boot": boot_id, "time": "2026-12-05T06:00:02+00:00",
+                     "message": "NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus"}
+                ]},
+                "samples": [sample(boot=boot_id)],
+                "baseline": sample(boot=boot_id),
+                "bmc": {"status": "missing", "entries": []},
+            }))
+            cli = runpy.run_path(str(GPUCHECK / "gpu-dropout"))
+            output = io.StringIO()
+            with patch.dict(cli["main"].__globals__, {
+                "snapshot": lambda: sample(boot=boot_id, coverage={}),
+                "journal": lambda *args, **kwargs: {"status": "ok", "events": [], "boot": boot_id},
+                "bmc": lambda: {"status": "missing", "entries": []},
+            }), patch.object(sys, "argv", ["gpu-dropout", "--state-dir", str(state), "diagnose"]), \
+                    contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+                cli["main"]()
+            self.assertIn("NVIDIA reported loss of PCIe access", output.getvalue())
+
+    def test_record_clears_lost_on_recovery_and_scopes_across_boots(self):
+        class StopLoop(Exception):
+            pass
+
+        with TemporaryDirectory() as directory:
+            state = Path(directory)
+            boot1 = "b" * 32
+            boot2 = "c" * 32
+            base = sample(boot=boot1, time="2026-12-05T06:00:00+00:00")
+            CLI["save"](state / "baseline.json", base)
+
+            # Sequence:
+            # 1) boot1 dropout (creates incident 1)
+            # 2) boot1 recovery after active window expired (clears active["lost"])
+            # 3) boot1 second dropout (must create incident 2)
+            # 4) boot2 persistent missing GPU after reboot (must create boot2 incident & shutdown check)
+            snaps = iter([
+                sample(boot=boot1, time="2026-12-05T06:01:00+00:00", pci={}, gpus={}),
+                sample(boot=boot1, time="2026-12-05T06:05:00+00:00"),
+                sample(boot=boot1, time="2026-12-05T06:10:00+00:00", pci={}, gpus={}),
+                sample(boot=boot2, time="2026-12-05T06:15:00+00:00", pci={}, gpus={}),
+            ])
+            times = iter([1000, 1000, 1000, 1500, 1500, 1500, 2000, 2000, 2000, 2500, 2500, 2500])
+            step = {"n": 0}
+            shutdown_since_seen = []
+
+            def fake_snapshot():
+                return next(snaps)
+
+            def fake_journal(boot, since=None, until=None):
+                if boot == boot1 and step["n"] == 3:
+                    shutdown_since_seen.append(since)
+                    return {
+                        "status": "ok",
+                        "boot": boot1,
+                        "events": [{
+                            "boot": boot1,
+                            "time": "2026-12-05T06:11:00+00:00",
+                            "message": "NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus",
+                        }],
+                    }
+                return {"status": "ok", "boot": boot, "events": []}
+
+            def fake_sleep(_):
+                step["n"] += 1
+                if step["n"] >= 4:
+                    raise StopLoop()
+
+            cli = runpy.run_path(str(GPUCHECK / "gpu-dropout"))
+            with patch.dict(cli["record"].__globals__, {
+                "snapshot": fake_snapshot,
+                "journal": fake_journal,
+                "bmc": lambda: {"status": "missing", "entries": []},
+            }), patch.object(cli["record"].__globals__["time"], "sleep", fake_sleep), \
+                    patch.object(cli["record"].__globals__["time"], "time", side_effect=lambda: next(times, 3000)):
+                with self.assertRaises(StopLoop):
+                    cli["record"](state, 30, 16 * 1024 * 1024)
+
+            boot1_incidents = sorted(state.glob(f"incident-{boot1}-*.json"))
+            boot2_incidents = sorted(state.glob(f"incident-{boot2}-*.json"))
+            # 2 runtime incidents + 1 shutdown incident on boot1
+            self.assertEqual(len(boot1_incidents), 3)
+            self.assertTrue((state / f"incident-{boot1}-shutdown.json").exists())
+            # Shutdown query used earlier history window (history[-3]), not just history[-1]
+            self.assertEqual(shutdown_since_seen, ["2026-12-05T06:01:00+00:00"])
+            # boot2 persistent missing GPU was not suppressed by boot1's active["lost"]
+            self.assertEqual(len(boot2_incidents), 1)
 
 
 if __name__ == "__main__":

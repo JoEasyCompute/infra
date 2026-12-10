@@ -304,7 +304,7 @@ install_unit() {
     cat > "$UNIT_PATH" <<EOF
 [Unit]
 Description=Resume gpu-bin.sh GPU binning after power cycle
-After=multi-user.target systemd-udev-settle.service nvidia-persistenced.service nvidia-runtime-policy.service
+After=systemd-udev-settle.service nvidia-persistenced.service nvidia-runtime-policy.service
 Wants=systemd-udev-settle.service
 
 [Service]
@@ -393,12 +393,21 @@ run_worker() {
     echo "$rc" > "$STATE_DIR/$uuid.rc"
 }
 
-xid79_bus_ids() {   # bus ids reported as fallen off since the given epoch
+normalize_bdf() {
+    printf '%s\n' "$1" | tr 'A-F' 'a-f' | sed -E '
+        s/^0*([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2})(\.[0-7])?$/\1/;
+        s/^([0-9a-f]{2}:[0-9a-f]{2})(\.[0-7])?$/0000:\1/
+    '
+}
+xid79_bus_ids() {   # bus ids (dddd:bb:dd) reported as fallen off since the given epoch
     "$JOURNALCTL" -k --since "@$1" --no-pager 2>/dev/null \
         | grep -Ei 'Xid \(PCI:[^)]*\): 79\b|fallen off the bus' \
-        | grep -Eio '[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}|[0-9a-f]{2}:[0-9a-f]{2}\.[0-9]' | sort -u
+        | grep -Eio '[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}(\.[0-7])?|[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]' \
+        | tr 'A-F' 'a-f' \
+        | sed -E 's/^0*([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2})(\.[0-7])?$/\1/; s/^([0-9a-f]{2}:[0-9a-f]{2})\.[0-7]$/0000:\1/' \
+        | sort -u
 }
-bus_short() { echo "$1" | sed -E 's/^0*([0-9a-fA-F]{4}):([0-9a-fA-F]{2}):([0-9a-fA-F]{2})\.([0-9]).*/\2:\3/' | tr 'A-F' 'a-f'; }
+bus_short() { normalize_bdf "$1"; }
 
 # ─── One climbing round ──────────────────────────────────────────────────────
 climb_round() {
@@ -443,7 +452,7 @@ climb_round() {
         rc="$(cat "$STATE_DIR/$uuid.rc" 2>/dev/null || echo 255)"
         wl="$LOG_DIR/${uuid}_${watts_now}W.log"
         ft=""
-        if echo "$fell" | grep -qi "$(bus_short "$(card_field "$uuid" 3)")" || [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ] \
+        if printf '%s\n' "$fell" | grep -Fxiq "$(bus_short "$(card_field "$uuid" 3)")" || [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ] \
            || [ -z "$(index_of "$uuid")" ]; then
             oc=drop; need_cycle=1
             if [ "$sidx" -eq 0 ]; then floor_bad=$((floor_bad + 1)); else drops_up=$((drops_up + 1)); fi
@@ -542,7 +551,7 @@ isolate_round() {
     WORKER_TAG=solo run_worker "$uuid" "$idx" "$floor" code memtest stress
     rc="$(cat "$STATE_DIR/$uuid.rc" 2>/dev/null || echo 255)"
     wl="$LOG_DIR/${uuid}_${floor}W_solo.log"
-    if xid79_bus_ids "$start" | grep -qi "$(bus_short "$(card_field "$uuid" 3)")" || [ "$rc" -eq 124 ] \
+    if xid79_bus_ids "$start" | grep -Fxiq "$(bus_short "$(card_field "$uuid" 3)")" || [ "$rc" -eq 124 ] \
        || [ "$rc" -eq 137 ] || [ -z "$(index_of "$uuid")" ]; then
         card_set "$uuid" 10 dropped; card_set "$uuid" 9 "$floor"
         card_set "$uuid" 12 "fell off bus at floor ${floor}W, also when tested alone"
@@ -584,25 +593,29 @@ warmup() {
 
 # ─── Confirm: all cards together at their ceilings ───────────────────────────
 confirm_round() {
-    local uuid idx c list="" start rc
+    local uuid idx c list="" start rc attempt_log
+    local participating=()
     for uuid in $(awk -F'\t' '$8!="" && ($10=="done"||$10=="dropped"){print $1}' "$CARDS"); do
         idx="$(index_of "$uuid")"; c="$(card_field "$uuid" 8)"
         [ -n "$idx" ] || { card_set "$uuid" 10 missing; continue; }
         smi -i "$idx" -pl "$c" >/dev/null 2>&1 || true
         list="${list:+$list,}$idx"
+        participating+=("$uuid")
     done
     [ -n "$list" ] || { run_set phase finish; return 0; }
     log "Confirm: GPUs $list together at their ceilings, stress ${CONFIRM_DURATION}s"
     start=$(date +%s)
+    attempt_log="$LOG_DIR/confirm_${start}_$$.log"
     timeout --kill-after=60 $((CONFIRM_DURATION + 1200)) "$FULLTEST" --gpu "$list" stress \
-        --burn-duration "$CONFIRM_DURATION" >> "$LOG_DIR/confirm.log" 2>&1
+        --burn-duration "$CONFIRM_DURATION" > "$attempt_log" 2>&1
     rc=$?
+    cat "$attempt_log" >> "$LOG_DIR/confirm.log"
     local fell; fell="$(xid79_bus_ids "$start")"
     if [ "$rc" -eq 0 ] && [ -z "$fell" ]; then
         # The power-anomaly check compares a card with its peers, so it is only
         # meaningful here, where all cards run in one fulltest.
         local flagged gi gu
-        flagged="$(grep -oE 'power anomaly on GPU\(s\) [0-9, ]+' "$LOG_DIR/confirm.log" | tail -1 | grep -oE '[0-9]+')"
+        flagged="$(grep -oE 'power anomaly on GPU\(s\) [0-9, ]+' "$attempt_log" | tail -1 | grep -oE '[0-9]+')"
         for gi in $flagged; do
             gu="$(smi --query-gpu=index,uuid --format=csv,noheader 2>/dev/null | awk -F', *' -v i="$gi" '$1==i{print $2}')"
             [ -n "$gu" ] || continue
@@ -612,10 +625,19 @@ confirm_round() {
         done
         log "Confirm passed"; run_set phase finish; return 0
     fi
-    # Step down every card that fell off; if none identifiable, step all down one.
-    local stepped=0 steps sidx
-    for uuid in $(awk -F'\t' '$8!=""{print $1}' "$CARDS"); do
-        if [ -n "$fell" ] && ! echo "$fell" | grep -qi "$(bus_short "$(card_field "$uuid" 3)")"; then continue; fi
+    # Step down participating cards that fell off; if none identifiable, step all participating cards down one.
+    local stepped=0 steps sidx targets=()
+    if [ -n "$fell" ]; then
+        for uuid in "${participating[@]}"; do
+            if printf '%s\n' "$fell" | grep -Fxiq "$(bus_short "$(card_field "$uuid" 3)")"; then
+                targets+=("$uuid")
+            fi
+        done
+    fi
+    if [ "${#targets[@]}" -eq 0 ]; then
+        targets=("${participating[@]}")
+    fi
+    for uuid in "${targets[@]}"; do
         steps="$(card_field "$uuid" 6)"; c="$(card_field "$uuid" 8)"
         sidx="$(echo "$steps" | tr ',' '\n' | grep -nx "$c" | cut -d: -f1)"
         if [ -n "$sidx" ] && [ "$sidx" -ge 2 ]; then
@@ -627,12 +649,17 @@ confirm_round() {
         stepped=$((stepped + 1))
     done
     log "Confirm failed (rc=$rc) — stepped down $stepped card(s)"
+    if [ "$stepped" -eq 0 ]; then
+        log "WARNING: no participating cards could be stepped down — moving to finish"
+        run_set phase finish
+        return 0
+    fi
     power_cycle "confirm burn failed"
 }
 
 finish() {
     local uuid key def c bg band grade serial bus slot model ff status ft note idx applied pct rung
-    local overrides="" host_lines="" report="" extra pctr cl nA=0 nB=0 nC=0 nND=0
+    local overrides="" host_lines="" report="" extra pctr cl nA=0 nB=0 nC=0 nU=0 nND=0
     run_set phase complete
     rm -f "$ACTIVE"
     remove_unit
@@ -674,7 +701,7 @@ finish() {
         printf '%s,%s,%s,"%s",%s,%s,"%s",%s,%s,%s,%s,%s,,,%s,,%s,"%s",%s\n' \
             "$RUN_ID" "$SERVER_ID" "$uuid" "$bus${slot:+ ($slot)}" "$model" "$serial" "$ft" "$rung" \
             "$def" "$c" "$ff" "$pct" "$grade" "$LOG_DIR/${uuid}_*.log" "$note" "$band" >> "$RESULT_CSV"
-        case "$grade" in A) nA=$((nA+1)) ;; B) nB=$((nB+1)) ;; *) nC=$((nC+1)) ;; esac
+        case "$grade" in A) nA=$((nA+1)) ;; B) nB=$((nB+1)) ;; C) nC=$((nC+1)) ;; *) nU=$((nU+1)) ;; esac
         # Readable copy: the notes after "status; index" are split one per line
         extra="${note#"status ${status}; index ${idx:-n/a}"}"; extra="${extra#; }"
         pctr=""; [ -n "$pct" ] && pctr=" ($(awk -v p="$pct" 'BEGIN{printf "%.0f", p*100}')%)"
@@ -692,7 +719,7 @@ finish() {
     done
 
     local expect found k nn
-    expect="$(run_get expect)"; found="$(wc -l < "$CARDS")"; nn="$(run_get node_note)"
+    expect="$(run_get expect)"; found="$(wc -l < "$CARDS" | tr -d ' ')"; nn="$(run_get node_note)"
     if [ -n "$expect" ] && [ "$found" -lt "$expect" ]; then
         for k in $(seq 1 $((expect - found))); do
             printf '%s,%s,%s,"%s",%s,%s,"%s",%s,%s,%s,%s,%s,,,%s,,%s,"%s",%s\n' \
@@ -740,7 +767,7 @@ finish() {
     restore_units
     {
         echo "gpu-bin results: server $SERVER_ID, run $RUN_ID (finished $(date '+%F %T'))"
-        echo "Cards: $((nA + nB + nC))   grade A: $nA   grade B: $nB   grade C: $nC$([ "$nND" -gt 0 ] && echo " (incl. $nND not detected)")"
+        echo "Cards: $((nA + nB + nC + nU))   grade A: $nA   grade B: $nB   grade C: $nC$([ "$nND" -gt 0 ] && echo " (incl. $nND not detected)")$([ "$nU" -gt 0 ] && echo "   unbanded: $nU")"
         [ -n "$nn" ] && echo "NODE NOTE: $nn"
         [ -n "$overrides" ] && echo "Per-card limits:$overrides$([ "$(run_get apply)" = yes ] || echo "  (NOT applied: run apply-on-host_${SERVER_ID}_${RUN_ID}.sh on the server's own OS)")"
         echo "Tracker rows: $RESULT_CSV"
@@ -761,20 +788,21 @@ while [ $# -gt 0 ]; do
         --force) FORCE=1 ;;
         --apply-limits) APPLY_LIMITS=yes ;;
         --record-limits) APPLY_LIMITS=no ;;
-        --expect-gpus) EXPECT_GPUS="$2"; shift ;;
-        --burn-duration) BURN_DURATION="$2"; shift ;;
-        --confirm-duration) CONFIRM_DURATION="$2"; shift ;;
-        --max-cycles) MAX_CYCLES="$2"; shift ;;
-        --step-timeout) STEP_TIMEOUT="$2"; shift ;;
+        --expect-gpus) [ $# -ge 2 ] || { echo "--expect-gpus requires a value" >&2; exit 1; }; EXPECT_GPUS="$2"; shift ;;
+        --burn-duration) [ $# -ge 2 ] || { echo "--burn-duration requires a value" >&2; exit 1; }; BURN_DURATION="$2"; shift ;;
+        --confirm-duration) [ $# -ge 2 ] || { echo "--confirm-duration requires a value" >&2; exit 1; }; CONFIRM_DURATION="$2"; shift ;;
+        --max-cycles) [ $# -ge 2 ] || { echo "--max-cycles requires a value" >&2; exit 1; }; MAX_CYCLES="$2"; shift ;;
+        --step-timeout) [ $# -ge 2 ] || { echo "--step-timeout requires a value" >&2; exit 1; }; STEP_TIMEOUT="$2"; shift ;;
         -h|--help) sed -n '2,50p' "$SCRIPT_PATH"; exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
     shift
 done
-[ -z "$EXPECT_GPUS" ] || [[ "$EXPECT_GPUS" =~ ^[0-9]+$ ]] || { echo "--expect-gpus must be a number" >&2; exit 1; }
+[ -z "$EXPECT_GPUS" ] || { [[ "$EXPECT_GPUS" =~ ^[0-9]+$ ]] && [ "$EXPECT_GPUS" -ge 1 ]; } || { echo "--expect-gpus must be a positive integer (>= 1)" >&2; exit 1; }
 for v in BURN_DURATION CONFIRM_DURATION MAX_CYCLES; do
-    [[ "${!v}" =~ ^[0-9]+$ ]] || { echo "$v must be a positive integer" >&2; exit 1; }
+    { [[ "${!v}" =~ ^[0-9]+$ ]] && [ "${!v}" -ge 1 ]; } || { echo "$v must be a positive integer (>= 1)" >&2; exit 1; }
 done
+[ -z "$STEP_TIMEOUT" ] || { [[ "$STEP_TIMEOUT" =~ ^[0-9]+$ ]] && [ "$STEP_TIMEOUT" -ge 1 ]; } || { echo "--step-timeout must be a positive integer (>= 1)" >&2; exit 1; }
 
 mkdir -p "$GPU_BIN_DIR" 2>/dev/null || { [ "$MODE" = status ] || { echo "cannot create $GPU_BIN_DIR (run as root?)" >&2; exit 1; }; }
 SERVER_ID="$(server_id)"; SERVER_DIR="$GPU_BIN_DIR/$SERVER_ID"; ACTIVE="$SERVER_DIR/active-run"
@@ -790,7 +818,7 @@ case "$MODE" in
     dry)
         STATE_DIR="$(mktemp -d)"; CARDS="$STATE_DIR/cards.tsv"
         discover
-        echo "Server $SERVER_ID - $(wc -l < "$CARDS") GPU(s) visible${EXPECT_GPUS:+, $EXPECT_GPUS expected} - ladders (W) per card; top step = card default:"
+        echo "Server $SERVER_ID - $(wc -l < "$CARDS" | tr -d ' ') GPU(s) visible${EXPECT_GPUS:+, $EXPECT_GPUS expected} - ladders (W) per card; top step = card default:"
         awk -F'\t' '{printf "  %-24s %-16s %-14s %-40s steps: %s\n", $4, $3, $13, $1, $6}' "$CARDS"
         if running_from_removable; then echo "Media: USB/live - per-card limits will be recorded, not applied"
         else echo "Media: host disk - per-card limits will be applied"; fi
@@ -808,6 +836,7 @@ esac
 if [ -n "$RUN_ID" ]; then
     # Continuing: keep the options the run was started with
     BURN_DURATION="$(run_get burn)"; CONFIRM_DURATION="$(run_get confirm)"; MAX_CYCLES="$(run_get max_cycles)"
+    [ -n "$STEP_TIMEOUT" ] || STEP_TIMEOUT="$(run_get step_timeout)"
     if [ "$(run_get phase)" = halted ]; then
         # A person running --resume by hand means the node was inspected/fixed
         if [ "$MODE" = resume ] && [ -z "${INVOCATION_ID:-}" ]; then
@@ -822,7 +851,7 @@ if [ -n "$RUN_ID" ]; then
     for u in $(cut -f1 "$CARDS"); do [ -n "$(index_of "$u")" ] && { seen=1; break; }; done
     if [ "$seen" -eq 0 ]; then
         run_set halted_from "$(run_get phase)"; run_set phase halted
-        reset_limits
+        reset_limits; remove_unit; restore_units
         die "none of run $RUN_ID's GPUs are visible on $SERVER_ID (GPUs swapped, or all lost?). Inspect, then --resume or --reset."
     fi
     log "Resuming run $RUN_ID on $SERVER_ID (phase $(run_get phase))"
@@ -842,14 +871,17 @@ else
     if [ "$APPLY_LIMITS" = auto ]; then
         if running_from_removable; then APPLY_LIMITS=no; else APPLY_LIMITS=yes; fi
     fi
+    STEP_TIMEOUT="${STEP_TIMEOUT:-$((BURN_DURATION + 1200))}"
     run_set phase warmup; run_set cycles 0; run_set burn "$BURN_DURATION"
     run_set confirm "$CONFIRM_DURATION"; run_set max_cycles "$MAX_CYCLES"; run_set apply "$APPLY_LIMITS"
+    run_set step_timeout "$STEP_TIMEOUT"
     run_set expect "$EXPECT_GPUS"
-    if [ -n "$EXPECT_GPUS" ] && [ "$(wc -l < "$CARDS")" -lt "$EXPECT_GPUS" ]; then
-        log "WARNING: $EXPECT_GPUS GPUs expected, only $(wc -l < "$CARDS") visible — the missing ones will be reported as not detected"
+    card_count="$(wc -l < "$CARDS" | tr -d ' ')"
+    if [ -n "$EXPECT_GPUS" ] && [ "$card_count" -lt "$EXPECT_GPUS" ]; then
+        log "WARNING: $EXPECT_GPUS GPUs expected, only $card_count visible — the missing ones will be reported as not detected"
     fi
     echo "$RUN_ID" > "$ACTIVE"
-    log "New run $RUN_ID on $SERVER_ID: $(wc -l < "$CARDS") GPU(s); burn ${BURN_DURATION}s/step; confirm ${CONFIRM_DURATION}s; max ${MAX_CYCLES} cycles; apply per-card limits: $APPLY_LIMITS"
+    log "New run $RUN_ID on $SERVER_ID: $card_count GPU(s); burn ${BURN_DURATION}s/step; confirm ${CONFIRM_DURATION}s; max ${MAX_CYCLES} cycles; apply per-card limits: $APPLY_LIMITS"
 fi
 STEP_TIMEOUT="${STEP_TIMEOUT:-$((BURN_DURATION + 1200))}"
 

@@ -32,7 +32,7 @@ NOW_EPOCH="$(date -u +%s)"
 
 # ─── Credentials ─────────────────────────────────────────────────────────
 load_credentials() {
-  local key val mode owner
+  local line key val mode owner
   IPMI_PASS="${IPMI_PASS:-${IPMI_PASSWORD:-}}"
   if [[ -z "$IPMI_PASS" && -f "$CRED_FILE" ]]; then
     mode="$(stat -c '%a' "$CRED_FILE")"; owner="$(stat -c '%u' "$CRED_FILE")"
@@ -41,13 +41,22 @@ load_credentials() {
       exit 2
     fi
     # Parsed as data, never sourced
-    while IFS='=' read -r key val; do
-      val="${val%$'\r'}"; val="${val#\'}"; val="${val%\'}"; val="${val#\"}"; val="${val%\"}"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      line="${line#"${line%%[![:space:]]*}"}"
+      [[ "$line" =~ ^IPMI_(USER|PASS|PASSWORD)= ]] || continue
+      key="${line%%=*}"
+      val="${line#*=}"
+      if [[ "$val" =~ ^\'(.*)\'$ ]]; then
+        val="${BASH_REMATCH[1]}"
+      elif [[ "$val" =~ ^\"(.*)\"$ ]]; then
+        val="${BASH_REMATCH[1]}"
+      fi
       case "$key" in
         IPMI_USER) IPMI_USER="$val" ;;
         IPMI_PASS|IPMI_PASSWORD) IPMI_PASS="$val" ;;
       esac
-    done < <(grep -E '^[[:space:]]*IPMI_(USER|PASS|PASSWORD)=' "$CRED_FILE" | sed 's/^[[:space:]]*//')
+    done < "$CRED_FILE"
   fi
   if [[ -z "$IPMI_PASS" ]]; then
     echo "ipmi-watch: no BMC password. Set IPMI_PASS, or create $CRED_FILE (0600) with IPMI_PASS=..." >&2
@@ -80,6 +89,7 @@ fi
 
 STATE="$(cat "$STATE_FILE")"
 ALERTS=()
+ALERT_IPS=()
 
 # Helper: run ipmitool check
 check_ipmi() {
@@ -101,9 +111,23 @@ check_ipmi() {
   fi
 }
 
-while IFS=, read -r ipmi_ip hostname server_ip; do
-  [[ -z "${ipmi_ip// }" ]] && continue
+while IFS=, read -r ipmi_ip hostname server_ip || [[ -n "${ipmi_ip:-}" ]]; do
+  ipmi_ip="${ipmi_ip#$'\xef\xbb\xbf'}"
+  ipmi_ip="${ipmi_ip%$'\r'}"
+  hostname="${hostname:-}"
+  hostname="${hostname%$'\r'}"
+  server_ip="${server_ip:-}"
+  server_ip="${server_ip%$'\r'}"
+  ipmi_ip="${ipmi_ip#"${ipmi_ip%%[![:space:]]*}"}"
+  ipmi_ip="${ipmi_ip%"${ipmi_ip##*[![:space:]]}"}"
+  hostname="${hostname#"${hostname%%[![:space:]]*}"}"
+  hostname="${hostname%"${hostname##*[![:space:]]}"}"
+  server_ip="${server_ip#"${server_ip%%[![:space:]]*}"}"
+  server_ip="${server_ip%"${server_ip##*[![:space:]]}"}"
+
+  [[ -z "$ipmi_ip" ]] && continue
   [[ "$ipmi_ip" =~ ^# ]] && continue
+  [[ "${ipmi_ip,,}" == "ipmi_ip" ]] && continue
 
   RESULT="$(check_ipmi "$ipmi_ip")"
   STATUS="${RESULT%%|*}"
@@ -125,21 +149,24 @@ while IFS=, read -r ipmi_ip hostname server_ip; do
         alert_count: 0,
         last_alert_ts: null,
         last_error: null,
-        last_ok_ts: null
+        last_ok_ts: null,
+        last_check_epoch: null
       }' <<<"$STATE")"
   fi
 
   PREV_STATUS="$(jq -r --arg ip "$ipmi_ip" '.hosts[$ip].status' <<<"$STATE")"
   ALERT_COUNT="$(jq -r --arg ip "$ipmi_ip" '.hosts[$ip].alert_count' <<<"$STATE")"
 
-  # Always refresh metadata from CSV
+  # Always refresh metadata and per-host check timestamp from CSV
   STATE="$(jq \
     --arg ip "$ipmi_ip" \
     --arg hn "$hostname" \
     --arg sip "$server_ip" \
+    --argjson now_epoch "$NOW_EPOCH" \
     '
     .hosts[$ip].hostname = $hn |
-    .hosts[$ip].server_ip = $sip
+    .hosts[$ip].server_ip = $sip |
+    .hosts[$ip].last_check_epoch = $now_epoch
     ' <<<"$STATE")"
 
   if [[ "$STATUS" == "UP" ]]; then
@@ -177,6 +204,11 @@ while IFS=, read -r ipmi_ip hostname server_ip; do
     ALERT_COUNT=0
   fi
 
+  STATE="$(jq \
+    --arg ip "$ipmi_ip" \
+    --arg err "$REASON" \
+    '.hosts[$ip].last_error = $err' <<<"$STATE")"
+
   if (( ALERT_COUNT < 2 )); then
     ALERTS+=(
       "$(printf "%s | %s | %s | down since %s | alert %d/2 | %s" \
@@ -184,19 +216,33 @@ while IFS=, read -r ipmi_ip hostname server_ip; do
         "$(jq -r --arg ip "$ipmi_ip" '.hosts[$ip].down_since' <<<"$STATE")" \
         "$((ALERT_COUNT + 1))" "$REASON")"
     )
-
-    STATE="$(jq \
-      --arg ip "$ipmi_ip" \
-      --arg now "$NOW_ISO" \
-      --arg err "$REASON" \
-      '
-      .hosts[$ip].alert_count += 1 |
-      .hosts[$ip].last_alert_ts = $now |
-      .hosts[$ip].last_error = $err
-      ' <<<"$STATE")"
+    ALERT_IPS+=("$ipmi_ip")
   fi
 
 done < "$CSV_FILE"
+
+# Send email before incrementing/persisting alert_count so failed mail delivery retries next run
+if (( ${#ALERTS[@]} > 0 )); then
+  if {
+    echo "The following IPMI endpoints are unreachable:"
+    echo
+    printf '%s\n' "${ALERTS[@]}"
+    echo
+    echo "This alert will be sent at most twice per outage."
+  } | mail -s "$MAIL_SUBJECT_PREFIX (${#ALERTS[@]})" "$MAIL_TO"; then
+    for alert_ip in "${ALERT_IPS[@]}"; do
+      STATE="$(jq \
+        --arg ip "$alert_ip" \
+        --arg now "$NOW_ISO" \
+        '
+        .hosts[$ip].alert_count += 1 |
+        .hosts[$ip].last_alert_ts = $now
+        ' <<<"$STATE")"
+    done
+  else
+    echo "ipmi-watch: failed to send alert email to $MAIL_TO" >&2
+  fi
+fi
 
 STATE="$(jq --arg now "$NOW_ISO" '.updated_at = $now' <<<"$STATE")"
 
@@ -209,60 +255,43 @@ mv "$TMP_STATE" "$STATE_FILE"
 mkdir -p "$PROM_DIR"
 PROM_TMP="${PROM_FILE}.tmp"
 
-{
-  echo "# HELP ipmi_watch_up IPMI reachability via ipmitool (1=up, 0=down/unknown)"
-  echo "# TYPE ipmi_watch_up gauge"
-  echo "# HELP ipmi_watch_alert_count Number of alerts sent in the current outage (0..2)"
-  echo "# TYPE ipmi_watch_alert_count gauge"
-  echo "# HELP ipmi_watch_last_check_epoch Last time the check ran for this target (unix epoch)"
-  echo "# TYPE ipmi_watch_last_check_epoch gauge"
-  echo "# HELP ipmi_watch_down_since_epoch Outage start time if down, else 0 (unix epoch)"
-  echo "# TYPE ipmi_watch_down_since_epoch gauge"
-  echo "# HELP ipmi_watch_last_ok_epoch Last successful check time, else 0 (unix epoch)"
-  echo "# TYPE ipmi_watch_last_ok_epoch gauge"
-
-  jq -r --argjson now_epoch "$NOW_EPOCH" '
+jq -r '
+  def prom_escape:
+    tostring | gsub("\\\\"; "\\\\") | gsub("\""; "\\\"") | gsub("\n"; "\\n");
+  def labels:
+    "{ipmi_ip=\"" + (.ipmi|prom_escape) + "\",hostname=\"" + (.hn|prom_escape) + "\",server_ip=\"" + (.sip|prom_escape) + "\"}";
+  [
     .hosts
     | to_entries[]
-    | .key as $ipmi
-    | .value.hostname as $hn
-    | .value.server_ip as $sip
-    | .value.status as $st
-    | (.value.alert_count // 0) as $ac
-    | (.value.down_since // "") as $ds
-    | (.value.last_ok_ts // "") as $ok
     | {
-        ipmi: $ipmi,
-        hn: ($hn // ""),
-        sip: ($sip // ""),
-        up: (if $st == "UP" then 1 else 0 end),
-        ac: $ac,
-        ds: $ds,
-        ok: $ok
+        ipmi: .key,
+        hn: (.value.hostname // ""),
+        sip: (.value.server_ip // ""),
+        up: (if .value.status == "UP" then 1 else 0 end),
+        ac: (.value.alert_count // 0),
+        lce: (.value.last_check_epoch // 0),
+        ds: (if (.value.down_since // "") == "" then "0" else (try ((.value.down_since|fromdateiso8601)|tostring) catch "0") end),
+        ok: (if (.value.last_ok_ts // "") == "" then "0" else (try ((.value.last_ok_ts|fromdateiso8601)|tostring) catch "0") end)
       }
-    | [
-        "ipmi_watch_up{ipmi_ip=\"" + .ipmi + "\",hostname=\"" + (.hn|gsub("\"";"\\\\\"")) + "\",server_ip=\"" + (.sip|gsub("\"";"\\\\\"")) + "\"} " + (.up|tostring),
-        "ipmi_watch_alert_count{ipmi_ip=\"" + .ipmi + "\",hostname=\"" + (.hn|gsub("\"";"\\\\\"")) + "\",server_ip=\"" + (.sip|gsub("\"";"\\\\\"")) + "\"} " + (.ac|tostring),
-        "ipmi_watch_last_check_epoch{ipmi_ip=\"" + .ipmi + "\",hostname=\"" + (.hn|gsub("\"";"\\\\\"")) + "\",server_ip=\"" + (.sip|gsub("\"";"\\\\\"")) + "\"} " + ($now_epoch|tostring),
-        "ipmi_watch_down_since_epoch{ipmi_ip=\"" + .ipmi + "\",hostname=\"" + (.hn|gsub("\"";"\\\\\"")) + "\",server_ip=\"" + (.sip|gsub("\"";"\\\\\"")) + "\"} " +
-          (if .ds == "" then "0" else (try ((.ds|fromdateiso8601)|tostring) catch "0") end),
-        "ipmi_watch_last_ok_epoch{ipmi_ip=\"" + .ipmi + "\",hostname=\"" + (.hn|gsub("\"";"\\\\\"")) + "\",server_ip=\"" + (.sip|gsub("\"";"\\\\\"")) + "\"} " +
-          (if .ok == "" then "0" else (try ((.ok|fromdateiso8601)|tostring) catch "0") end)
-      ]
-    | .[]
-  ' "$STATE_FILE"
-} > "$PROM_TMP"
+  ] as $rows
+  | (
+      "# HELP ipmi_watch_up IPMI reachability via ipmitool (1=up, 0=down/unknown)",
+      "# TYPE ipmi_watch_up gauge",
+      ($rows[] | "ipmi_watch_up" + labels + " " + (.up|tostring)),
+      "# HELP ipmi_watch_alert_count Number of alerts sent in the current outage (0..2)",
+      "# TYPE ipmi_watch_alert_count gauge",
+      ($rows[] | "ipmi_watch_alert_count" + labels + " " + (.ac|tostring)),
+      "# HELP ipmi_watch_last_check_epoch Last time the check ran for this target (unix epoch)",
+      "# TYPE ipmi_watch_last_check_epoch gauge",
+      ($rows[] | "ipmi_watch_last_check_epoch" + labels + " " + (.lce|tostring)),
+      "# HELP ipmi_watch_down_since_epoch Outage start time if down, else 0 (unix epoch)",
+      "# TYPE ipmi_watch_down_since_epoch gauge",
+      ($rows[] | "ipmi_watch_down_since_epoch" + labels + " " + .ds),
+      "# HELP ipmi_watch_last_ok_epoch Last successful check time, else 0 (unix epoch)",
+      "# TYPE ipmi_watch_last_ok_epoch gauge",
+      ($rows[] | "ipmi_watch_last_ok_epoch" + labels + " " + .ok)
+    )
+' "$STATE_FILE" > "$PROM_TMP"
 
 mv "$PROM_TMP" "$PROM_FILE"
 # --- end Prometheus export ---
-
-# Send email if required
-if (( ${#ALERTS[@]} > 0 )); then
-  {
-    echo "The following IPMI endpoints are unreachable:"
-    echo
-    printf '%s\n' "${ALERTS[@]}"
-    echo
-    echo "This alert will be sent at most twice per outage."
-  } | mail -s "$MAIL_SUBJECT_PREFIX (${#ALERTS[@]})" "$MAIL_TO"
-fi

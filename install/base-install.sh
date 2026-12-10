@@ -11,19 +11,6 @@
 # set -u catches unbound variables. set -o pipefail catches pipe failures.
 set -uo pipefail
 
-# ─── Logging ──────────────────────────────────────────────────
-LOG_DIR="/var/log/gpu-node-install"
-sudo mkdir -p "${LOG_DIR}" && sudo chmod 777 "${LOG_DIR}"
-LOG_FILE="${LOG_DIR}/install-$(date +%Y%m%d-%H%M%S).log"
-exec > >(tee -a "${LOG_FILE}") 2> >(tee -a "${LOG_FILE}" >&2)
-
-echo "════════════════════════════════════════════════════════"
-echo " GPU Node Installation Script  (v1.9 — 2026-02-27)"
-echo " Log: ${LOG_FILE}"
-echo " Started: $(date)"
-echo "════════════════════════════════════════════════════════"
-echo ""
-
 # ─── Color helpers ────────────────────────────────────────────
 RED='\033[0;31m'; YELLOW='\033[1;33m'; GREEN='\033[0;32m'
 CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
@@ -90,8 +77,12 @@ EOF
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --driver)    DRIVER_VERSION="$2"; shift 2 ;;
-        --cuda)      CUDA_VERSION="$2";   shift 2 ;;
+        --driver)
+            [[ $# -ge 2 ]] || error "--driver requires a value"
+            DRIVER_VERSION="$2"; shift 2 ;;
+        --cuda)
+            [[ $# -ge 2 ]] || error "--cuda requires a value"
+            CUDA_VERSION="$2"; shift 2 ;;
         --yes)       NON_INTERACTIVE=true; shift ;;
         --no-gpu-stack) SKIP_GPU_STACK=true; shift ;;
         --freeze-gpu-stack) FREEZE_GPU_STACK=true; shift ;;
@@ -101,6 +92,19 @@ while [[ $# -gt 0 ]]; do
         *) error "Unknown option: $1. Use --help for usage." ;;
     esac
 done
+
+# ─── Logging ──────────────────────────────────────────────────
+LOG_DIR="/var/log/gpu-node-install"
+sudo mkdir -p "${LOG_DIR}" && sudo chmod 777 "${LOG_DIR}"
+LOG_FILE="${LOG_DIR}/install-$(date +%Y%m%d-%H%M%S).log"
+exec > >(tee -a "${LOG_FILE}") 2> >(tee -a "${LOG_FILE}" >&2)
+
+echo "════════════════════════════════════════════════════════"
+echo " GPU Node Installation Script  (v1.9 — 2026-02-27)"
+echo " Log: ${LOG_FILE}"
+echo " Started: $(date)"
+echo "════════════════════════════════════════════════════════"
+echo ""
 
 # ═══════════════════════════════════════════════════════════════
 # STEP 1 — Detect Ubuntu Version
@@ -224,7 +228,7 @@ GPU_STACK_HOLD_EXCLUDE_REGEX='^(cuda-keyring|nvidia-container-toolkit|nvidia-con
 
 _gpu_stack_packages_from_dpkg() {
     dpkg -l 2>/dev/null \
-        | awk '$1 == "ii" { print $2 }' \
+        | awk '$1 ~ /^[ih]i$/ { print $2 }' \
         | grep -E "${GPU_STACK_HOLD_REGEX}" \
         | grep -Ev "${GPU_STACK_HOLD_EXCLUDE_REGEX}" \
         | sort -u \
@@ -454,7 +458,8 @@ legacy_nvidia_package_removals() {
 }
 
 prepare_nvidia_driver_transition() {
-    (( DRIVER_VERSION >= 590 )) || return 0
+    [[ "${SKIP_GPU_STACK:-false}" == false ]] || return 0
+    [[ "${DRIVER_VERSION:-}" =~ ^[0-9]+$ ]] && (( DRIVER_VERSION >= 590 )) || return 0
 
     local -a legacy_packages=()
     local package
@@ -464,6 +469,13 @@ prepare_nvidia_driver_transition() {
     ((${#legacy_packages[@]} > 0)) || return 0
 
     info "Resolving the NVIDIA branch transition before bootstrap APT installs"
+    apt_get_noninteractive install -y \
+        ca-certificates curl gnupg dkms build-essential \
+        || warn "Could not pre-install bootstrap/DKMS prerequisites before driver transition — continuing"
+    local kver; kver=$(uname -r)
+    apt_get_noninteractive install -y \
+        "linux-headers-${kver}" linux-headers-generic \
+        || warn "Could not pre-install kernel headers for ${kver} before driver transition — continuing"
     install_cuda_keyring
     install_nvidia_stack
     GPU_STACK_INSTALLED_EARLY=true
@@ -656,11 +668,21 @@ install_benchmark_python_runtime() {
         error "Benchmark Python ${benchmark_version} install completed but the executable could not be found"
     fi
 
-    "${py_bin}" -m venv /tmp/infra-benchmark-python-check 2>/dev/null \
-        || error "Benchmark Python ${benchmark_version} cannot create virtual environments"
-    rm -rf /tmp/infra-benchmark-python-check
+    local venv_check_dir
+    venv_check_dir="$(mktemp -d /tmp/infra-benchmark-python-check.XXXXXX)" \
+        || error "Unable to create temporary directory for benchmark Python check"
+    if ! "${py_bin}" -m venv "${venv_check_dir}" 2>/dev/null; then
+        rm -rf "${venv_check_dir}"
+        error "Benchmark Python ${benchmark_version} cannot create virtual environments"
+    fi
+    rm -rf "${venv_check_dir}"
 
     py_bin_dir="$(dirname "${py_bin}")"
+    export INFRA_PYTHON_BENCH="${py_bin}"
+    export INFRA_PYTHON_BENCH_DIR="${py_bin_dir}"
+    export INFRA_PYTHON_BENCH_VERSION="${benchmark_version}"
+    export PATH="${py_bin_dir}:${PATH}"
+
     sudo tee /etc/profile.d/infra-python.sh > /dev/null <<EOF
 # Infra benchmark Python — added by base-install.sh
 export INFRA_PYTHON_BENCH="${py_bin}"
@@ -896,10 +918,14 @@ install_user_access() {
 
     sudo install -d -m 0700 -o "${target_user}" -g "${target_group}" "${ssh_dir}"
     auth_tmp="$(mktemp)"
-    if [[ -f "${authorized_keys}" ]]; then
-        cat "${authorized_keys}" > "${auth_tmp}"
+    if sudo test -f "${authorized_keys}"; then
+        sudo cat "${authorized_keys}" > "${auth_tmp}" \
+            || { rm -f "${auth_tmp}"; error "Cannot read ${authorized_keys}"; }
     fi
     if ! grep -Fxq "${access_key}" "${auth_tmp}"; then
+        if [[ -s "${auth_tmp}" && -n "$(tail -c 1 "${auth_tmp}")" ]]; then
+            printf '\n' >> "${auth_tmp}"
+        fi
         printf '%s\n' "${access_key}" >> "${auth_tmp}"
         success "Added SSH authorized key for ${target_user}"
     else
@@ -930,16 +956,29 @@ install_user_access() {
 install_shell_aliases() {
     section "Shell Aliases"
 
-    local repo_root alias_source target_user target_home target_group
-    repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-    alias_source="${repo_root}/.aliases"
-    [[ -f "${alias_source}" ]] || error "Repo alias file not found: ${alias_source}"
-
+    local script_dir candidate alias_source target_user target_home target_group
     target_user="${SUDO_USER:-${USER:-}}"
     [[ -n "${target_user}" && "${target_user}" != "root" ]] || target_user="${USER:-root}"
     target_home="$(getent passwd "${target_user}" 2>/dev/null | awk -F: '{print $6}' || true)"
     [[ -n "${target_home}" ]] || target_home="${HOME:-/root}"
     target_group="$(id -gn "${target_user}" 2>/dev/null || echo "${target_user}")"
+
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    alias_source=""
+    for candidate in \
+        "${script_dir}/.aliases" \
+        "${script_dir}/../.aliases" \
+        "${target_home}/infra/.aliases" \
+        "${HOME:-}/infra/.aliases"; do
+        if [[ -n "${candidate}" && -f "${candidate}" ]]; then
+            alias_source="${candidate}"
+            break
+        fi
+    done
+    if [[ -z "${alias_source}" ]]; then
+        warn "Repo alias file (.aliases) not found in ${script_dir}, ${script_dir}/.., or infra checkout — skipping shell aliases"
+        return 0
+    fi
 
     local aliases_file bashrc zshrc fish_config fish_aliases
     aliases_file="${target_home}/.aliases"
@@ -953,10 +992,10 @@ install_shell_aliases() {
     local tmp_file
     tmp_file="$(mktemp)"
 
-    mkdir -p "${target_home}"
+    sudo test -d "${target_home}" || sudo install -d -m 0755 -o "${target_user}" -g "${target_group}" "${target_home}"
 
-    if [[ -f "${aliases_file}" ]]; then
-        awk -v start="${managed_start}" -v end="${managed_end}" '
+    if sudo test -f "${aliases_file}"; then
+        sudo awk -v start="${managed_start}" -v end="${managed_end}" '
             BEGIN { skip = 0 }
             $0 == start { skip = 1; next }
             $0 == end { skip = 0; next }
@@ -974,11 +1013,17 @@ install_shell_aliases() {
 
     install_rc_block() {
         local rc_file="$1" rc_body="$2"
-        local rc_tmp
+        local rc_tmp rc_dir
         rc_tmp="$(mktemp)"
-        mkdir -p "$(dirname "${rc_file}")"
-        if [[ -f "${rc_file}" ]]; then
-            awk -v start="${managed_start}" -v end="${managed_end}" '
+        rc_dir="$(dirname "${rc_file}")"
+        if [[ "${rc_dir}" == "${target_home}/.config/fish" ]]; then
+            sudo test -d "${target_home}/.config" || sudo install -d -m 0755 -o "${target_user}" -g "${target_group}" "${target_home}/.config"
+            sudo test -d "${rc_dir}" || sudo install -d -m 0755 -o "${target_user}" -g "${target_group}" "${rc_dir}"
+        elif ! sudo test -d "${rc_dir}"; then
+            sudo install -d -m 0755 -o "${target_user}" -g "${target_group}" "${rc_dir}"
+        fi
+        if sudo test -f "${rc_file}"; then
+            sudo awk -v start="${managed_start}" -v end="${managed_end}" '
                 BEGIN { skip = 0 }
                 $0 == start { skip = 1; next }
                 $0 == end { skip = 0; next }
@@ -998,6 +1043,8 @@ install_shell_aliases() {
     install_rc_block "${zshrc}" '[ -f "$HOME/.aliases" ] && . "$HOME/.aliases"'
     success "Updated bashrc and zshrc to source ~/.aliases"
 
+    local fish_aliases_tmp
+    fish_aliases_tmp="$(mktemp)"
     {
         printf '# Autogenerated by base-install.sh from repo .aliases\n'
         printf '# Fish wrappers call bash so the repo bash aliases stay the single source of truth.\n\n'
@@ -1006,12 +1053,12 @@ install_shell_aliases() {
             local alias_name
             alias_name="${BASH_REMATCH[1]}"
             printf "function %s --description 'Repo alias from ~/.aliases'\n" "${alias_name}"
-            printf '    bash -lc '\''source "$HOME/.aliases"; %s'\''\n' "${alias_name}"
+            printf '    bash -lc '\''shopt -s expand_aliases\nsource "$HOME/.aliases"\n%s "$@"'\'' -- $argv\n' "${alias_name}"
             printf 'end\n\n'
         done < "${alias_source}"
-    } > "${fish_aliases}.tmp"
-    sudo install -m 0644 -o "${target_user}" -g "${target_group}" "${fish_aliases}.tmp" "${fish_aliases}"
-    rm -f "${fish_aliases}.tmp"
+    } > "${fish_aliases_tmp}"
+    sudo install -m 0644 -o "${target_user}" -g "${target_group}" "${fish_aliases_tmp}" "${fish_aliases}"
+    rm -f "${fish_aliases_tmp}"
 
     install_rc_block "${fish_config}" 'if test -f "$HOME/.aliases.fish"
     source "$HOME/.aliases.fish"
@@ -1052,7 +1099,7 @@ install_cuda_keyring() {
         info "CUDA keyring already present — skipping"
     else
         info "Downloading: ${url}"
-        wget -q --show-progress -O "/tmp/${deb}" "${url}" \
+        curl -fsSL -o "/tmp/${deb}" "${url}" \
             || error "Failed to download CUDA keyring from ${url}"
         sudo dpkg -i "/tmp/${deb}" \
             || error "Failed to install CUDA keyring"
@@ -1377,7 +1424,7 @@ offer_reboot() {
 
     if [[ "${NVIDIA_REBOOT_REQUIRED}" == true ]] || ! (command -v nvidia-smi &>/dev/null && nvidia-smi &>/dev/null); then
         warn "Reboot required before GPU workloads to activate the installed NVIDIA driver."
-        info "After reboot, rerun with --driver ${DRIVER_VERSION} --cuda ${CUDA_VERSION} if DCGM, gpu-burn, or validation was deferred."
+        info "After reboot, rerun with --driver ${DRIVER_VERSION} --cuda ${CUDA_DISPLAY_VERSION:-${CUDA_VERSION:-}} if DCGM, gpu-burn, or validation was deferred."
         if [[ "${NON_INTERACTIVE}" == true ]]; then
             info "Non-interactive — reboot manually to activate NVIDIA kernel modules."
         else
@@ -1453,8 +1500,8 @@ uninstall_node() {
 
     local pkgs_to_remove
     pkgs_to_remove=$(dpkg -l 2>/dev/null \
-        | grep -P '^ii\s+(nvidia|cuda|cudnn|datacenter-gpu-manager|libnvidia|libcuda|libcudnn|nvtop|smartmontools|ioping)' \
-        | awk '{print $2}' | tr '\n' ' ')
+        | grep -P '^[ih]i\s+(nvidia|cuda|cudnn|datacenter-gpu-manager|libnvidia|libcuda|libcudnn|nvtop|smartmontools|ioping)' \
+        | awk '{print $2}' | tr '\n' ' ' || true)
     # Note: lvm2, mdadm, lsof are general system tools — we remove them only if
     # they were not present before our install. We purge selectively below.
 
@@ -1475,7 +1522,7 @@ uninstall_node() {
     # Purging packages doesn't always clean DKMS — do it explicitly
     if command -v dkms &>/dev/null; then
         local dkms_entries
-        dkms_entries=$(dkms status 2>/dev/null | grep -i nvidia | awk -F'[,: ]+' '{print $1"/"$2}' || true)
+        dkms_entries=$(dkms status 2>/dev/null | grep -i nvidia | awk -F'[,/: ]+' '{print $1"/"$2}' | sort -u || true)
         if [[ -n "${dkms_entries}" ]]; then
             while IFS= read -r entry; do
                 [[ -z "${entry}" ]] && continue
@@ -1518,6 +1565,13 @@ uninstall_node() {
         info "No NVIDIA modprobe.d files found — already clean"
     fi
 
+    # Ensure nouveau is not blocked in any remaining conf BEFORE rebuilding initramfs
+    if grep -rq "blacklist nouveau" /etc/modprobe.d/ 2>/dev/null; then
+        warn "nouveau blacklist still present in modprobe.d — removing"
+        sudo sed -i '/blacklist nouveau/d' /etc/modprobe.d/*.conf 2>/dev/null || true
+        sudo sed -i '/options nouveau modeset=0/d' /etc/modprobe.d/*.conf 2>/dev/null || true
+    fi
+
     # ── 6. Rebuild initramfs ───────────────────────────────────
     # Critical: without this, nouveau blacklist persists in initrd
     # and the open-source driver won't load on next boot.
@@ -1529,12 +1583,6 @@ uninstall_node() {
 
     # ── 7. Re-enable Nouveau ──────────────────────────────────
     section "Re-enabling Nouveau Driver"
-    # Ensure nouveau is not blocked in any remaining conf
-    if grep -r "blacklist nouveau" /etc/modprobe.d/ 2>/dev/null; then
-        warn "nouveau blacklist still present in modprobe.d — removing"
-        sudo sed -i '/blacklist nouveau/d' /etc/modprobe.d/*.conf 2>/dev/null || true
-        sudo sed -i '/options nouveau modeset=0/d' /etc/modprobe.d/*.conf 2>/dev/null || true
-    fi
     # Try to load nouveau now (will succeed if GPU is not in use)
     if sudo modprobe nouveau 2>/dev/null; then
         success "Nouveau driver loaded"
@@ -1649,10 +1697,10 @@ uninstall_node() {
 
     if sudo grep -Fq '# BEGIN infra SSH key-only login' /etc/ssh/sshd_config 2>/dev/null; then
         info "Keeping the managed SSH key because password login is disabled."
-    elif [[ -f "${authorized_keys}" ]]; then
+    elif sudo test -f "${authorized_keys}"; then
         local auth_tmp
         auth_tmp="$(mktemp)"
-        awk -v key="${access_key}" '$0 != key { print }' "${authorized_keys}" > "${auth_tmp}"
+        sudo awk -v key="${access_key}" '$0 != key { print }' "${authorized_keys}" > "${auth_tmp}"
         if [[ -s "${auth_tmp}" ]]; then
             sudo install -m 0600 -o "${target_user}" -g "${target_group}" "${auth_tmp}" "${authorized_keys}"
         else
@@ -1673,7 +1721,7 @@ uninstall_node() {
 
     # ── 10. Remove CUDA apt keyring and sources ───────────────
     section "Removing CUDA Repo & Keyring"
-    if dpkg -l cuda-keyring 2>/dev/null | grep -q '^ii'; then
+    if dpkg -l cuda-keyring 2>/dev/null | grep -Eq '^[ih]i'; then
         apt_get_noninteractive purge -y cuda-keyring || true
         success "cuda-keyring package removed"
     fi
@@ -1753,7 +1801,7 @@ uninstall_node() {
     section "Uninstall Verification"
     local remaining
     remaining=$(dpkg -l 2>/dev/null \
-        | grep -P '^ii\s+(nvidia|cuda|cudnn|datacenter-gpu-manager|libnvidia)' \
+        | grep -P '^[ih]i\s+(nvidia|cuda|cudnn|datacenter-gpu-manager|libnvidia)' \
         | awk '{print $2}' | tr '\n' ' ' || true)
 
     if [[ -n "${remaining}" ]]; then
@@ -1814,12 +1862,14 @@ uninstall_node() {
 # Disable SSH password authentication only after installing the login user's key.
 finalize_ssh_access() {
     section "Final Step -- SSH Key Authentication"
-    local target_user target_home target_group ssh_dir keys key_tmp config_tmp backup effective peer
+    local target_user target_home target_group ssh_dir keys key_tmp config_tmp backup effective peer ssh_active
     local config="/etc/ssh/sshd_config"
     local access_key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG3WsgbyzKCqXrdZJyWiRA/SHPC1nGAfs6bvnj7K/PZ9 ezc@local'
     target_user="${SUDO_USER:-${USER:-}}"
-    [[ -n "${target_user}" && "${target_user}" != root ]] \
-        || error "SSH password login was not changed. Run the installer via sudo from the intended non-root login account."
+    if [[ -z "${target_user}" || "${target_user}" == root ]]; then
+        warn "SSH password login was not changed (no non-root target user; SUDO_USER is unset). Run via sudo from the intended non-root login account to disable SSH password login."
+        return 0
+    fi
     target_home=$(getent passwd "${target_user}" | awk -F: '{print $6}')
     [[ "${target_home}" == /* && -d "${target_home}" ]] || error "Cannot resolve the SSH user's home directory"
     target_group=$(id -gn "${target_user}") || error "Cannot resolve the SSH user's group"
@@ -1828,11 +1878,14 @@ finalize_ssh_access() {
     ssh_dir="${target_home}/.ssh"
     keys="${ssh_dir}/authorized_keys"
     key_tmp=$(mktemp) || error "Cannot create key staging file"
-    if [[ -f "${keys}" ]]; then
+    if sudo test -f "${keys}"; then
         sudo cat "${keys}" > "${key_tmp}" || { rm -f "${key_tmp}"; error "Cannot read authorized_keys"; }
     fi
     if ! grep -Fxq "${access_key}" "${key_tmp}"; then
-        printf '\n%s\n' "${access_key}" >> "${key_tmp}"
+        if [[ -s "${key_tmp}" && -n "$(tail -c 1 "${key_tmp}")" ]]; then
+            printf '\n' >> "${key_tmp}"
+        fi
+        printf '%s\n' "${access_key}" >> "${key_tmp}"
     fi
     sudo install -d -m 0700 -o "${target_user}" -g "${target_group}" "${ssh_dir}" \
         && sudo install -m 0600 -o "${target_user}" -g "${target_group}" "${key_tmp}" "${keys}" \
@@ -1879,11 +1932,17 @@ finalize_ssh_access() {
         rm -f "${config_tmp}" "${backup}"
         error "SSH Match rules or AuthorizedKeysFile override key-only access for ${target_user}; original configuration retained"
     fi
+    ssh_active=false
+    if sudo systemctl is-active --quiet ssh 2>/dev/null; then
+        ssh_active=true
+    fi
     if ! sudo install -m 0644 -o root -g root "${config_tmp}" "${config}" \
         || ! sudo /usr/sbin/sshd -t \
-        || ! sudo systemctl reload ssh; then
+        || { [[ "${ssh_active}" == true ]] && ! sudo systemctl reload ssh; }; then
         sudo install -m 0644 -o root -g root "${backup}" "${config}" || error "SSH rollback failed; backup is ${backup}"
-        sudo systemctl reload ssh || warn "Could not reload restored SSH configuration"
+        if [[ "${ssh_active}" == true ]]; then
+            sudo systemctl reload ssh || warn "Could not reload restored SSH configuration"
+        fi
         rm -f "${config_tmp}" "${backup}"
         error "SSH change failed; previous configuration restored"
     fi
@@ -1904,6 +1963,8 @@ main() {
             if [[ -n "${DRIVER_VERSION}" || -n "${CUDA_VERSION}" || "${FREEZE_GPU_STACK}" == true || "${UNFREEZE_GPU_STACK}" == true ]]; then
                 warn "--no-gpu-stack ignores --driver, --cuda, --freeze-gpu-stack, and --unfreeze-gpu-stack"
             fi
+            DRIVER_VERSION=""
+            CUDA_VERSION=""
             FREEZE_GPU_STACK=false
             UNFREEZE_GPU_STACK=false
         else

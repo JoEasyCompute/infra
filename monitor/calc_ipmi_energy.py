@@ -172,6 +172,17 @@ def build_gap_report(full_idx: pd.DatetimeIndex, series: pd.Series, top_n: int) 
     )
 
 
+def parse_timestamps(series: pd.Series) -> pd.Series:
+    for kwargs in ({"format": "ISO8601"}, {"format": "mixed"}, {}):
+        try:
+            t = pd.to_datetime(series, utc=True, errors="coerce", **kwargs)
+        except (TypeError, ValueError):
+            continue
+        if not t.isna().all():
+            return t
+    return pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns, UTC]")
+
+
 def compute_energy(df: pd.DataFrame, timecol: str, powercol: Optional[str], fill: str, tz: str, top_gaps: int) -> Result:
     if timecol not in df.columns:
         raise ValueError(f"Missing time column '{timecol}'. Columns: {list(df.columns)}")
@@ -182,13 +193,13 @@ def compute_energy(df: pd.DataFrame, timecol: str, powercol: Optional[str], fill
         if powercol not in df.columns:
             raise ValueError(f"Missing power column '{powercol}'. Columns: {list(df.columns)}")
 
-    # Parse timestamps (handles 'Z'), convert to requested tz
-    t = pd.to_datetime(df[timecol], utc=True, errors="coerce")
+    # Parse timestamps (handles 'Z' and mixed ISO8601 precision) in UTC
+    t = parse_timestamps(df[timecol])
     if t.isna().all():
         raise ValueError("All timestamps failed to parse. Check the timestamp format and --timecol.")
 
     df = df.copy()
-    df["_ts"] = t.dt.tz_convert(tz)
+    df["_ts"] = t
 
     # Parse power values
     df["_p"] = pd.to_numeric(df[powercol], errors="coerce")
@@ -196,18 +207,20 @@ def compute_energy(df: pd.DataFrame, timecol: str, powercol: Optional[str], fill
     if df.empty:
         raise ValueError("No valid rows after parsing timestamps and power values.")
 
-    # Normalise to minute buckets. If multiple readings per minute, average them.
+    # Normalise to minute buckets in UTC to avoid DST AmbiguousTimeError.
     df["_minute"] = df["_ts"].dt.floor("min")
     per_min = df.groupby("_minute")["_p"].mean().sort_index()
 
-    start = per_min.index.min()
-    end = per_min.index.max()
+    start_utc = per_min.index.min()
+    end_utc = per_min.index.max()
 
-    # Complete minute timeline INSIDE [start..end]
-    full_idx = pd.date_range(start=start, end=end, freq="1min", tz=tz)
-    series = per_min.reindex(full_idx)
+    # Complete minute timeline INSIDE [start..end] in UTC
+    full_idx_utc = pd.date_range(start=start_utc, end=end_utc, freq="1min", tz="UTC")
+    series = per_min.reindex(full_idx_utc)
 
-    gap_report = build_gap_report(full_idx, series, top_n=top_gaps)
+    # Convert timestamps to requested display timezone only for reporting
+    full_idx_display = full_idx_utc.tz_convert(tz)
+    gap_report = build_gap_report(full_idx_display, series, top_n=top_gaps)
 
     # Fill policy (internal gaps only)
     if fill == "locf":
@@ -225,9 +238,9 @@ def compute_energy(df: pd.DataFrame, timecol: str, powercol: Optional[str], fill
     avg_watts = float(filled.mean())
 
     return Result(
-        start=start,
-        end=end,
-        minutes_total=len(full_idx),
+        start=start_utc.tz_convert(tz),
+        end=end_utc.tz_convert(tz),
+        minutes_total=len(full_idx_utc),
         powercol=powercol,
         avg_watts=avg_watts,
         total_kwh=total_kwh,
@@ -239,7 +252,7 @@ def main() -> int:
     args = parse_args()
 
     try:
-        df = pd.read_csv(args.csv)
+        df = pd.read_csv(args.csv, encoding="utf-8-sig")
         res = compute_energy(df, args.timecol, args.powercol, args.fill, args.tz, args.top_gaps)
     except Exception as e:
         print(f"ERROR: {e}", file=sys.stderr)

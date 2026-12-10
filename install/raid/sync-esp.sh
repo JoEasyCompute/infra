@@ -21,21 +21,29 @@ die()  { logger -t sync-esp -p user.err  -- "$*"; printf 'ERROR: %s\n' "$*" >&2;
 
 cleanup() {
   if [[ -d "$TMP_MOUNT_BASE" ]]; then
+    local m
     for m in "$TMP_MOUNT_BASE"/*; do
-      [[ -d "$m" ]] && mountpoint -q "$m" && umount "$m" 2>/dev/null || true
+      [[ -d "$m" ]] || continue
+      if mountpoint -q "$m" 2>/dev/null; then
+        umount "$m" 2>/dev/null || true
+      fi
+      if ! mountpoint -q "$m" 2>/dev/null; then
+        rmdir "$m" 2>/dev/null || true
+      fi
     done
-    rmdir "$TMP_MOUNT_BASE"/* 2>/dev/null || true
-    rmdir "$TMP_MOUNT_BASE"   2>/dev/null || true
+    rmdir "$TMP_MOUNT_BASE" 2>/dev/null || true
   fi
 }
-trap cleanup EXIT
 
 # Single-instance lock so dpkg + timer can't collide
 exec 9>"$LOCK_FILE"
 flock -n 9 || { log "another instance running, exiting"; exit 0; }
+trap cleanup EXIT
 
-ACTIVE_ESP="$(findmnt -no SOURCE "$ESP_MOUNT")" \
-  || die "$ESP_MOUNT is not mounted"
+ACTIVE_ESP="$(findmnt -no SOURCE -t vfat -M "$ESP_MOUNT" | tail -n1)"
+[[ -n "$ACTIVE_ESP" && -b "$ACTIVE_ESP" ]] \
+  || die "$ESP_MOUNT is not mounted on a vfat block device (got: '${ACTIVE_ESP:-none}')"
+ACTIVE_ESP="$(readlink -f "$ACTIVE_ESP")"
 
 mapfile -t ALL_ESPS < <(
   lsblk -rno NAME,PARTTYPE | \
@@ -50,25 +58,29 @@ mkdir -p "$TMP_MOUNT_BASE"
 
 rc=0
 for esp in "${ALL_ESPS[@]}"; do
-  [[ "$esp" == "$ACTIVE_ESP" ]] && continue
+  esp_real="$(readlink -f "$esp")"
+  [[ "$esp_real" == "$ACTIVE_ESP" ]] && continue
 
-  mnt="$TMP_MOUNT_BASE/$(basename "$esp")"
+  mnt="$TMP_MOUNT_BASE/$(basename "$esp_real")"
   mkdir -p "$mnt"
 
-  if ! mount -t vfat -o rw "$esp" "$mnt" 2>/dev/null; then
-    warn "could not mount $esp, skipping"
+  if ! mount -t vfat -o rw "$esp_real" "$mnt" 2>/dev/null; then
+    warn "could not mount $esp_real, skipping"
     rc=1
     continue
   fi
 
-  if rsync -aHX --delete "$ESP_MOUNT/" "$mnt/"; then
-    log "synced -> $esp"
+  if rsync -rt --delete --modify-window=1 "$ESP_MOUNT/" "$mnt/"; then
+    log "synced -> $esp_real"
   else
-    warn "rsync to $esp returned non-zero"
+    warn "rsync to $esp_real returned non-zero"
     rc=1
   fi
 
-  umount "$mnt"
+  if ! umount "$mnt"; then
+    warn "could not unmount $mnt ($esp_real)"
+    rc=1
+  fi
 done
 
 exit "$rc"

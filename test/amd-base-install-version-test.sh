@@ -61,4 +61,9 @@ for spec in '22.04 jammy' '24.04 noble'; do
     distro=${UBUNTU_VERSION_ID/./}
     grep -Fxq "deb [arch=amd64 signed-by=/etc/apt/keyrings/amdrocm.gpg] https://stable.repo.amd.com/rocm/core/packages/ubuntu$distro stable main" "$TEST_TMP/rocm.list"
 done
+UBUNTU_VERSION_ID=26.04 UBUNTU_CODENAME=resolute ROCM_VERSION=7.13
+install_rocm_repos
+grep -Fxq "deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/amdgpu/31.30/ubuntu resolute main" "$TEST_TMP/amdgpu.list"
+grep -Fxq "deb [arch=amd64 signed-by=/etc/apt/keyrings/amdrocm.gpg] https://repo.amd.com/rocm/packages-multi-arch/ubuntu2604 stable main" "$TEST_TMP/rocm.list"
+[[ -s "$TEST_TMP/rocm.gpg" && -s "$TEST_TMP/amdrocm.gpg" ]] || { echo '26.04 missing separate driver/ROCm keyrings' >&2; exit 1; }
 echo 'AMD version selection and repository tests passed'

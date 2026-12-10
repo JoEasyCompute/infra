@@ -58,9 +58,9 @@ case "$SCENARIO:$kind" in
     received_only:single) echo '{"end":{"sum_received":{"bits_per_second":2000000000}}}'; exit 0 ;;
 esac
 if [[ "$kind" == stress ]]; then
-    echo '[SUM] 0.00-60.00 sec 10 GBytes 2 Gbits/sec sender'
+    echo '[SUM] 0.00-60.00 sec 10 GBytes 2 Gbits/sec 0 sender'
 else
-    echo '{"end":{"sum_sent":{"bits_per_second":2000000000},"sum_received":{"bits_per_second":2000000000}}}'
+    echo '{"end":{"sum_sent":{"bits_per_second":2000000000},"sum_received":{"bits_per_second":2000000000},"sum_received_bidir_reverse":{"bits_per_second":1500000000}}}'
 fi
 IPERF
 cat > "$TEST_DIR/bin/timeout" <<'TIMEOUT'
@@ -106,6 +106,20 @@ run_case received_only success
 run_case bidir_unsupported success
 run_case bidir_failure success
 run_case healthy_stress success --stress
+stress_gbps=$(jq -r 'select(.event == "stress_test") | .gbps' "$TEST_DIR/healthy_stress/result.jsonl")
+if [[ "$stress_gbps" != "2.00" && "$stress_gbps" != "2" ]] || ! grep -Fq 'Final throughput: 2 Gbits/sec' "$TEST_DIR/healthy_stress/result.log"; then
+    echo "FAIL healthy_stress throughput parsing: gbps=${stress_gbps:-missing}"
+    failures=$((failures + 1))
+else
+    echo "PASS healthy_stress throughput parsed: gbps=$stress_gbps"
+fi
+bidir_recv=$(jq -r 'select(.event == "bandwidth_bidir") | .recv_gbps' "$TEST_DIR/healthy/result.jsonl")
+if [[ "$bidir_recv" != "1.50" && "$bidir_recv" != "1.5" ]]; then
+    echo "FAIL healthy bidir reverse parsing: recv_gbps=${bidir_recv:-missing}"
+    failures=$((failures + 1))
+else
+    echo "PASS healthy bidir reverse parsed: recv_gbps=$bidir_recv"
+fi
 run_case stress_failure failed --stress
 run_case connectivity_failure failed
 run_case dependency_failure failed

@@ -11,6 +11,8 @@ CASPER_DIR="${OUTDIR}/casper"
 
 COMPRESSOR="${COMPRESSOR:-zstd}"
 USB_ROOT="/mnt/usbroot"
+RESOLV_BACKUP=""
+POLICY_RC_INSTALLED=false
 
 usage() {
   cat <<EOF
@@ -82,22 +84,65 @@ check_usb_root() {
 }
 
 install_prereqs_hint() {
-  for cmd in rsync mksquashfs chroot; do
+  for cmd in rsync mksquashfs chroot mountpoint findmnt; do
     command -v "$cmd" >/dev/null || fail "Missing command: $cmd. Install required packages first."
   done
 }
 
+assert_no_rootfs_mounts() {
+  [[ -e "$ROOTFS" ]] || return 0
+  local remaining
+  remaining="$(findmnt -rn -o TARGET -R "$ROOTFS" 2>/dev/null || true)"
+  if [[ -n "$remaining" ]]; then
+    fail "Refusing to modify or remove $ROOTFS while mounts remain active: ${remaining}"
+  fi
+}
+
+cleanup_chroot_artifacts() {
+  if [[ "${POLICY_RC_INSTALLED:-false}" == true ]]; then
+    rm -f "$ROOTFS/usr/sbin/policy-rc.d" || true
+    POLICY_RC_INSTALLED=false
+  fi
+  if [[ -n "${RESOLV_BACKUP:-}" && -f "${RESOLV_BACKUP}" ]]; then
+    cp -a "$RESOLV_BACKUP" "$ROOTFS/etc/resolv.conf" || true
+    rm -f "$RESOLV_BACKUP" || true
+    RESOLV_BACKUP=""
+  fi
+}
+
 cleanup_mounts() {
-  set +e
-  mountpoint -q "$ROOTFS/run"  && umount "$ROOTFS/run"
-  mountpoint -q "$ROOTFS/sys"  && umount "$ROOTFS/sys"
-  mountpoint -q "$ROOTFS/proc" && umount "$ROOTFS/proc"
-  mountpoint -q "$ROOTFS/dev"  && umount "$ROOTFS/dev"
-  set -e
+  local strict="${1:-true}"
+  local failed=false
+  local mnt
+
+  cleanup_chroot_artifacts
+
+  for mnt in "$ROOTFS/run" "$ROOTFS/sys" "$ROOTFS/proc" "$ROOTFS/dev"; do
+    if mountpoint -q "$mnt" 2>/dev/null; then
+      if ! umount "$mnt"; then
+        echo "[ERROR] Failed to unmount $mnt" >&2
+        failed=true
+      fi
+    fi
+  done
+
+  if [[ -e "$ROOTFS" ]]; then
+    local remaining
+    remaining="$(findmnt -rn -o TARGET -R "$ROOTFS" 2>/dev/null || true)"
+    if [[ -n "$remaining" ]]; then
+      echo "[ERROR] Mounts still active under $ROOTFS: $remaining" >&2
+      failed=true
+    fi
+  fi
+
+  if [[ "$failed" == true && "$strict" == true ]]; then
+    fail "One or more chroot mounts could not be unmounted cleanly."
+  fi
 }
 
 copy_rootfs() {
   log "Creating clean rootfs workspace: $ROOTFS"
+  assert_no_rootfs_mounts
   rm -rf "$ROOTFS"
   mkdir -p "$ROOTFS"
 
@@ -132,6 +177,7 @@ generalise_rootfs() {
 
   rm -rf "$ROOTFS/tmp/"* || true
   rm -rf "$ROOTFS/var/tmp/"* || true
+  rm -f "$ROOTFS/var/cache/apt/archives/"*.deb || true
   rm -f "$ROOTFS/root/.bash_history" || true
   rm -f "$ROOTFS/home/"*/.bash_history || true
 
@@ -146,18 +192,50 @@ EOF
 }
 
 prepare_chroot() {
-  log "Mounting chroot bind paths"
-  mount --bind /dev  "$ROOTFS/dev"
-  mount --bind /proc "$ROOTFS/proc"
-  mount --bind /sys  "$ROOTFS/sys"
-  mount --bind /run  "$ROOTFS/run"
+  log "Mounting chroot virtual filesystems"
+  mkdir -p "$ROOTFS/dev" "$ROOTFS/proc" "$ROOTFS/sys" "$ROOTFS/run"
+  mount --bind /dev "$ROOTFS/dev"
+  mount -t proc proc "$ROOTFS/proc"
+  mount -t sysfs sysfs "$ROOTFS/sys"
+  mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs "$ROOTFS/run"
+
+  # Provide host DNS resolution inside chroot without bind-mounting host /run
+  if [[ -r /etc/resolv.conf ]]; then
+    if [[ -L "$ROOTFS/etc/resolv.conf" ]]; then
+      local resolv_target
+      resolv_target="$(readlink "$ROOTFS/etc/resolv.conf")"
+      if [[ "$resolv_target" == /* ]]; then
+        mkdir -p "$(dirname "${ROOTFS}${resolv_target}")"
+        cp -L /etc/resolv.conf "${ROOTFS}${resolv_target}"
+      else
+        mkdir -p "$(dirname "$ROOTFS/etc/${resolv_target}")"
+        cp -L /etc/resolv.conf "$ROOTFS/etc/${resolv_target}"
+      fi
+    else
+      if [[ -f "$ROOTFS/etc/resolv.conf" ]]; then
+        RESOLV_BACKUP="$(mktemp)"
+        cp -a "$ROOTFS/etc/resolv.conf" "$RESOLV_BACKUP"
+      fi
+      cp -L /etc/resolv.conf "$ROOTFS/etc/resolv.conf"
+    fi
+  fi
+
+  # Prevent package maintainer scripts from starting services inside chroot
+  if [[ ! -e "$ROOTFS/usr/sbin/policy-rc.d" ]]; then
+    cat >"$ROOTFS/usr/sbin/policy-rc.d" <<'EOF'
+#!/bin/sh
+exit 101
+EOF
+    chmod 0755 "$ROOTFS/usr/sbin/policy-rc.d"
+    POLICY_RC_INSTALLED=true
+  fi
 
   log "Installing/refreshing live boot components inside chroot"
   chroot "$ROOTFS" /bin/bash -c '
 set -e
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y casper live-boot live-config initramfs-tools network-manager openssh-server
+apt-get install -y casper initramfs-tools network-manager openssh-server
 update-initramfs -u -k all
 
 cat >/etc/systemd/system/regenerate-ssh-host-keys.service <<'"'"'EOF'"'"'
@@ -202,13 +280,23 @@ build_squashfs() {
 copy_kernel_initrd() {
   log "Copying kernel and initrd"
 
-  local latest_kernel
-  local kver
+  local latest_kernel=""
+  local kver=""
+  local candidate cand_kver
 
-  latest_kernel="$(ls "$ROOTFS"/boot/vmlinuz-* | sort -V | tail -1)"
-  kver="$(basename "$latest_kernel" | sed 's/^vmlinuz-//')"
+  while IFS= read -r candidate; do
+    [[ -f "$candidate" ]] || continue
+    case "$candidate" in
+      *.efi.signed|*.old) continue ;;
+    esac
+    cand_kver="$(basename "$candidate" | sed 's/^vmlinuz-//')"
+    if [[ -f "$ROOTFS/boot/initrd.img-$cand_kver" ]]; then
+      latest_kernel="$candidate"
+      kver="$cand_kver"
+    fi
+  done < <(find "$ROOTFS/boot" -maxdepth 1 -type f -name 'vmlinuz-*' | sort -V)
 
-  [[ -f "$ROOTFS/boot/initrd.img-$kver" ]] || fail "Missing initrd for kernel $kver"
+  [[ -n "$kver" && -n "$latest_kernel" ]] || fail "No matching vmlinuz-* / initrd.img-* pair found under $ROOTFS/boot"
 
   mkdir -p "$OUTDIR"
   cp "$ROOTFS/boot/vmlinuz-$kver" "$OUTDIR/vmlinuz"
@@ -251,13 +339,13 @@ EOF
 main() {
   parse_args "$@"
   need_root
-  trap cleanup_mounts EXIT
+  trap 'cleanup_mounts false' EXIT
   install_prereqs_hint
   check_usb_root
   copy_rootfs
-  generalise_rootfs
   prepare_chroot
-  cleanup_mounts
+  cleanup_mounts true
+  generalise_rootfs
   build_squashfs
   copy_kernel_initrd
   write_metadata

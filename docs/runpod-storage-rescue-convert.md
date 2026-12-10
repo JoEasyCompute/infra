@@ -74,7 +74,7 @@ sudo bash ./runpod-storage-rescue-convert.sh \
 
 Apply mode:
 
-1. Requires an unmounted, linear ext4 `ubuntu-lv` in a VG containing only that LV.
+1. Requires an unmounted, linear (single- or multi-segment) ext4 `ubuntu-lv` in a VG containing only that LV.
    Confirms the exact loop-image/containerd-bind source layout and standard
    Docker `overlay2` configuration. Refuses hidden data beneath runtime mounts.
 2. Mounts the image read-only, copies its contents to a new external backup

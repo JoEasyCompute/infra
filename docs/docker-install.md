@@ -344,7 +344,7 @@ For each of /var/lib/docker and /var/lib/containerd:
         → Skip (already migrated and mounted)
 
     Real directory with content?
-        → Stop docker and containerd services
+        → Stop docker.socket, docker, and containerd services
         → rsync -aHSx <source>/ → /data/container-runtime/<subdir>/
             -a: archive mode   -H: hard links
             -S: sparse files   -x: stay on one filesystem
@@ -360,7 +360,7 @@ For each of /var/lib/docker and /var/lib/containerd:
 
 The `.pre-migration.bak` directories are intentionally left on disk. Remove them manually once you have confirmed the new layout is working correctly.
 
-When `--runpod-storage-layout` is used, `/var/lib/docker` must become the XFS mountpoint itself. The script stages any existing `/var/lib/docker` directory to `/var/lib/docker.pre-migration.bak` before mounting, then copies that staged data back onto the mounted XFS volume. Existing `/var/lib/containerd` data is migrated into `/var/lib/docker/containerd` before `/var/lib/containerd` is replaced by a bind mount.
+When `--runpod-storage-layout` is used, `/var/lib/docker` must become the XFS mountpoint itself. The script stages any existing `/var/lib/docker` directory to a timestamped `/var/lib/docker.pre-migration.<timestamp>.<pid>.bak` directory before mounting, copies that staged data onto the mounted XFS volume, and renames the staging backup to `.migrated` so subsequent runs never re-copy stale files over live `/var/lib/docker`. Existing `/var/lib/containerd` data is migrated into `/var/lib/docker/containerd` before `/var/lib/containerd` is replaced by a bind mount.
 
 ### Loopback Image Provisioning (`_provision_loopback_image`)
 
@@ -572,8 +572,8 @@ sudo /opt/provision/docker-install.sh --uninstall
 | `/etc/docker/daemon.json` + `/etc/docker` | `rm -f` / `rm -rf` |
 | `/var/lib/docker` bind mount | Unmounted, fstab entry removed, directory removed |
 | `/var/lib/containerd` bind mount | Unmounted, fstab entry removed, directory removed |
-| `/data/container-runtime` XFS volume | Unmounted, fstab entry removed |
-| `/data/container-runtime` directory | `rm -rf` (all container data destroyed) |
+| `/data/container-runtime` XFS volume | Unmounted (aborts before removal if still busy), fstab entry removed, `systemctl daemon-reload` |
+| `/data/container-runtime` directory | `rm -rf` only after unmount succeeds |
 | `/etc/modprobe.d/blacklist-nouveau.conf` | `rm -f` |
 | Phase state file | Deleted |
 
@@ -611,7 +611,7 @@ mountpoint /var/lib/containerd
 # Bind mount sources
 findmnt /var/lib/docker
 findmnt /var/lib/containerd
-# Expected SOURCE: /data/container-runtime/docker (etc.)
+# Expected SOURCE: <backing-device>[/docker] and <backing-device>[/containerd]
 
 # fstab entries
 grep -E 'container-runtime|var/lib/docker|var/lib/containerd' /etc/fstab
@@ -661,8 +661,7 @@ docker info | grep 'Docker Root Dir'
 findmnt /var/lib/docker
 
 # Then remove backups
-sudo rm -rf /var/lib/docker.pre-migration.bak
-sudo rm -rf /var/lib/containerd.pre-migration.bak
+sudo rm -rf /var/lib/docker.pre-migration* /var/lib/containerd.pre-migration*
 df -h /
 ```
 

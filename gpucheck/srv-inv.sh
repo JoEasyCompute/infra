@@ -71,13 +71,13 @@ while (($#)); do
   case "$1" in
     --table|-t) FORMAT="table"; shift;;
     --json)     FORMAT="json"; shift;;
-    -o|--out)   OUTFILE="${2:-}"; shift 2;;
-    --csv)      CSV_SPEC="${2:-}"; shift 2;;
-    --all-csv)  CSV_DIR="${2:-}"; shift 2;;
+    -o|--out)   [[ $# -ge 2 ]] || { echo "Missing value for $1" >&2; exit 1; }; OUTFILE="$2"; shift 2;;
+    --csv)      [[ $# -ge 2 ]] || { echo "Missing value for $1" >&2; exit 1; }; CSV_SPEC="$2"; shift 2;;
+    --all-csv)  [[ $# -ge 2 ]] || { echo "Missing value for $1" >&2; exit 1; }; CSV_DIR="$2"; shift 2;;
     --no-gpu)   NO_GPU=1; shift;;
     --debug)    DEBUG="1"; shift;;
     --version)  echo "$VERSION"; exit 0;;
-    -h|--help)  sed -n '1,220p' "$0"; exit 0;;
+    -h|--help)  sed -n '2,42p' "$0"; exit 0;;
     *) echo "Unknown arg: $1" >&2; exit 1;;
   esac
 done
@@ -85,15 +85,15 @@ done
 # ---------- Collectors (TSV → jq) ----------
 collect_system(){
   log "collect_system"
-  local now host os kern virt
+  local now host os kern virt hctl=""
   now=$(date -Is)
   host=$(hostname 2>/dev/null || echo "")
-  if have hostnamectl; then
-    os=$(hostnamectl 2>/dev/null | awk -F': ' '/Operating System/{print $2}')
+  if have hostnamectl && hctl="$(hostnamectl 2>/dev/null)"; then
+    os=$(awk -F': ' '/Operating System/{print $2}' <<<"$hctl")
     kern=$(uname -r)
-    virt=$(hostnamectl 2>/dev/null | awk -F': ' '/Virtualization/{print $2}')
+    virt=$(awk -F': ' '/Virtualization/{print $2}' <<<"$hctl")
   else
-    os=$(grep -m1 PRETTY_NAME /etc/os-release | cut -d= -f2 | tr -d '"')
+    os=$(grep -m1 PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2 | tr -d '"' || true)
     kern=$(uname -r)
     virt=""
   fi
@@ -103,18 +103,18 @@ collect_system(){
 
 collect_cpu(){
   log "collect_cpu"
-  if have dmidecode && $SUDO TIMEOUT dmidecode -t processor >/dev/null 2>&1; then
-    $SUDO TIMEOUT dmidecode -t processor 2>/dev/null | awk 'BEGIN{RS="\n\n"; FS="\n"}
+  if have dmidecode && TIMEOUT $SUDO dmidecode -t processor >/dev/null 2>&1; then
+    TIMEOUT $SUDO dmidecode -t processor 2>/dev/null | awk 'BEGIN{RS="\n\n"; FS="\n"}
       /Processor Information/ {
         sok=mfg=ver=id=serial=core=thr="";
         for(i=1;i<=NF;i++){
-          if($i~/(Socket Designation:)/) sok=substr($i,index($i,": ")+2);
-          if($i~/(Manufacturer:)/)       mfg=substr($i,index($i,": ")+2);
-          if($i~/(Version:)/)            ver=substr($i,index($i,": ")+2);
-          if($i~/(ID:)/)                 id =substr($i,index($i,": ")+2);
-          if($i~/(Serial Number:)/)      serial=substr($i,index($i,": ")+2);
-          if($i~/(Core Count:)/)         core=substr($i,index($i,": ")+2);
-          if($i~/(Thread Count:)/)       thr =substr($i,index($i,": ")+2);
+          if($i ~ /^[[:space:]]*Socket Designation:/) sok=substr($i,index($i,": ")+2);
+          if($i ~ /^[[:space:]]*Manufacturer:/)       mfg=substr($i,index($i,": ")+2);
+          if($i ~ /^[[:space:]]*Version:/)            ver=substr($i,index($i,": ")+2);
+          if($i ~ /^[[:space:]]*ID:/)                 id =substr($i,index($i,": ")+2);
+          if($i ~ /^[[:space:]]*Serial Number:/)      serial=substr($i,index($i,": ")+2);
+          if($i ~ /^[[:space:]]*Core Count:/)         core=substr($i,index($i,": ")+2);
+          if($i ~ /^[[:space:]]*Thread Count:/)       thr =substr($i,index($i,": ")+2);
         }
         printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\n", sok,mfg,ver,id,serial,core,thr);
       }' | jq -R -s '
@@ -124,28 +124,28 @@ collect_cpu(){
                cores:(.[5]|tonumber?), threads:(.[6]|tonumber?)})'
   else
     lscpu | awk -F': *' '/Model name/{print $2; exit}' |
-      jq -R -s 'map(select(length>0)) | map({model:., note:"Serials require dmidecode (sudo)."})'
+      jq -R -s 'split("\n") | map(select(length>0)) | map({model:., note:"Serials require dmidecode (sudo)."})'
   fi
 }
 
 collect_ram(){
   log "collect_ram"
-  if have dmidecode && $SUDO TIMEOUT dmidecode -t memory >/dev/null 2>&1; then
-    $SUDO TIMEOUT dmidecode -t memory 2>/dev/null | awk 'BEGIN{RS="\n\n"; FS="\n"}
+  if have dmidecode && TIMEOUT $SUDO dmidecode -t memory >/dev/null 2>&1; then
+    TIMEOUT $SUDO dmidecode -t memory 2>/dev/null | awk 'BEGIN{RS="\n\n"; FS="\n"}
       /Memory Device/ {
         size=type=speed=cfg=mfg=part=serial=locator=bank="";
         for(i=1;i<=NF;i++){
-          if($i~/(Size:)/)                    size=substr($i,index($i,": ")+2);
-          if($i~/(Type:)/)                    type=substr($i,index($i,": ")+2);
-          if($i~/(Speed:)/)                   speed=substr($i,index($i,": ")+2);
-          if($i~/(Configured Memory Speed:)/) cfg =substr($i,index($i,": ")+2);
-          if($i~/(Manufacturer:)/)            mfg  =substr($i,index($i,": ")+2);
-          if($i~/(Part Number:)/)             part =substr($i,index($i,": ")+2);
-          if($i~/(Serial Number:)/)           serial=substr($i,index($i,": ")+2);
-          if($i~/(Locator:)/)                 locator=substr($i,index($i,": ")+2);
-          if($i~/(Bank Locator:)/)            bank=substr($i,index($i,": ")+2);
+          if($i ~ /^[[:space:]]*Size:/)                    size=substr($i,index($i,": ")+2);
+          if($i ~ /^[[:space:]]*Type:/)                    type=substr($i,index($i,": ")+2);
+          if($i ~ /^[[:space:]]*Speed:/)                   speed=substr($i,index($i,": ")+2);
+          if($i ~ /^[[:space:]]*Configured Memory Speed:/) cfg =substr($i,index($i,": ")+2);
+          if($i ~ /^[[:space:]]*Manufacturer:/)            mfg  =substr($i,index($i,": ")+2);
+          if($i ~ /^[[:space:]]*Part Number:/)             part =substr($i,index($i,": ")+2);
+          if($i ~ /^[[:space:]]*Serial Number:/)           serial=substr($i,index($i,": ")+2);
+          if($i ~ /^[[:space:]]*Locator:/)                 locator=substr($i,index($i,": ")+2);
+          if($i ~ /^[[:space:]]*Bank Locator:/)            bank=substr($i,index($i,": ")+2);
         }
-        if(size!="No Module Installed"){
+        if(size!="" && size!="No Module Installed"){
           printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", locator,bank,size,type,speed,cfg,mfg,part,serial);
         }
       }' | jq -R -s '
@@ -166,34 +166,42 @@ get_physical_slot_via_lspci(){ lspci -s "$1" -vv 2>/dev/null | sed -n 's/.*Physi
 
 # SMBIOS slotmap (BDF -> Designation)
 build_smbios_slotmap(){
-  if have dmidecode && $SUDO TIMEOUT dmidecode -t slot >/dev/null 2>&1; then
-    $SUDO TIMEOUT dmidecode -t slot 2>/dev/null | awk 'BEGIN{RS="\n\n"; FS="\n"}
+  if have dmidecode && TIMEOUT $SUDO dmidecode -t slot >/dev/null 2>&1; then
+    TIMEOUT $SUDO dmidecode -t slot 2>/dev/null | awk 'BEGIN{RS="\n\n"; FS="\n"}
       /System Slot Information/ {
         slot=""; bus="";
         for(i=1;i<=NF;i++){
-          if($i~/(Designation:)/)   { slot=substr($i,index($i,": ")+2) }
-          if($i~/(Bus Address:)/)   { bus =substr($i,index($i,": ")+2) }
+          if($i ~ /^[[:space:]]*Designation:/)   { slot=substr($i,index($i,": ")+2) }
+          if($i ~ /^[[:space:]]*Bus Address:/)   { bus =substr($i,index($i,": ")+2) }
         }
         if(bus!=""){
-          gsub(/[ \t]/,"",bus); tolower(bus);
-          if (bus !~ /^0000:/) bus="0000:" bus
+          gsub(/[ \t]/,"",bus); bus=tolower(bus);
+          if (bus ~ /^0000[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/) sub(/^0000/, "", bus);
+          else if (bus ~ /^ffff:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/) sub(/^ffff:/, "0000:", bus);
+          else if (bus ~ /^[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/) bus="0000:" bus;
           printf("%s\t%s\n", bus, slot);
         }
       }' | jq -R -s '
         split("\n") | map(select(length>0))
-        | map(split("\t") | { (.[0]|ascii_downcase): .[1] }) | add'
+        | map(split("\t") | { (.[0]|ascii_downcase): .[1] }) | add // {}'
   else
     jq -n '{}'
   fi
 }
 
-# Find nearest upstream BDF (bridge/root) from a given device BDF
+# Find nearest upstream SMBIOS slot designation from a given device BDF
 nearest_slot_for_bdf(){
-  local bdf="$1" p path
+  local bdf="$1" smbios_map="$2" p path slot
   path="$(readlink -f "/sys/bus/pci/devices/$bdf")" || { echo ""; return; }
   while :; do
     p="$(basename "$path")"
-    if [[ "$p" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then echo "$p"; return; fi
+    if [[ "$p" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
+      slot="$(printf '%s\n' "$smbios_map" | jq -r --arg k "${p,,}" '.[$k] // empty')"
+      if [[ -n "$slot" ]]; then
+        echo "$slot"
+        return
+      fi
+    fi
     local next; next="$(readlink -f "$path/..")" || break
     [[ "$next" == "$path" ]] && break
     path="$next"
@@ -214,34 +222,34 @@ read_link_sysfs(){
   ms="$(normalize_speed "$(extract_gts "Speed $(read_attr "$dev/max_link_speed")")")"
   [[ -n "$cs" ]] && cg="$(speed_to_gen "$cs")" && sp="$cs"
   [[ -n "$ms" ]] && mg="$(speed_to_gen "$ms")"
-  echo "${cg} ${cw} ${mg} ${mw} ${sp}"
+  printf '%s\t%s\t%s\t%s\t%s\n' "${cg:-?}" "${cw:-?}" "${mg:-?}" "${mw:-?}" "${sp:-?}"
 }
 read_link_lspci(){
-  local addr="$1" vv cap sta cw mw cg mg sp
+  local addr="$1" vv cap sta cw="" mw="" cg="" mg="" sp=""
   vv="$(lspci -s "$addr" -vv 2>/dev/null || true)"
   sta="$(grep -m1 -E "LnkSta:.*Speed[[:space:]]*[0-9.]*[[:space:]]*GT/s,.*Width x[0-9]+" <<<"$vv" || true)"
   cap="$(grep -m1 -E "LnkCap:.*Speed[[:space:]]*[0-9.]*[[:space:]]*GT/s,.*Width x[0-9]+" <<<"$vv" || true)"
   [[ -n "$sta" ]] && { sp="$(normalize_speed "$(extract_gts "$sta")")"; cw="$(sed -n 's/.*Width x\([0-9]\+\).*/\1/p' <<<"$sta")"; cg="$(speed_to_gen "$sp")"; }
   [[ -n "$cap" ]] && { mw="$(sed -n 's/.*Width x\([0-9]\+\).*/\1/p' <<<"$cap")"; local cps; cps="$(normalize_speed "$(extract_gts "$cap")")"; mg="$(speed_to_gen "$cps")"; }
-  echo "${cg:-} ${cw:-} ${mg:-} ${mw:-} ${sp:-}"
+  printf '%s\t%s\t%s\t%s\t%s\n' "${cg:-?}" "${cw:-?}" "${mg:-?}" "${mw:-?}" "${sp:-?}"
 }
-link_ok(){ local cg="$1" cw="$2" sp="$5"; [[ -n "$cg" || -n "$cw" || -n "$sp" ]] && [[ "$sp" != "0 GT/s" ]]; }
+link_ok(){ local cg="$1" cw="$2" sp="$5"; [[ ( "$cg" != "?" && -n "$cg" ) || ( "$cw" != "?" && -n "$cw" ) || ( "$sp" != "?" && -n "$sp" ) ]] && [[ "$sp" != "0 GT/s" ]]; }
 get_link_info(){
   local addr="$1" path p cg cw mg mw sp
-  path="$(readlink -f "/sys/bus/pci/devices/$addr")" || { echo "? ? ? ? ?"; return; }
+  path="$(readlink -f "/sys/bus/pci/devices/$addr")" || { printf '?\t?\t?\t?\t?\n'; return; }
   while :; do
     p="$(basename "$path")"
     if [[ "$p" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
-      read -r cg cw mg mw sp <<<"$(read_link_sysfs "$p")"
-      if link_ok "$cg" "$cw" "$mg" "$mw" "$sp"; then echo "${cg:-?} ${cw:-?} ${mg:-?} ${mw:-?} ${sp:-?}"; return; fi
-      read -r cg cw mg mw sp <<<"$(read_link_lspci "$p")"
-      if link_ok "$cg" "$cw" "$mg" "$mw" "$sp"; then echo "${cg:-?} ${cw:-?} ${mg:-?} ${mw:-?} ${sp:-?}"; return; fi
+      IFS=$'\t' read -r cg cw mg mw sp <<<"$(read_link_sysfs "$p")"
+      if link_ok "$cg" "$cw" "$mg" "$mw" "$sp"; then printf '%s\t%s\t%s\t%s\t%s\n' "${cg:-?}" "${cw:-?}" "${mg:-?}" "${mw:-?}" "${sp:-?}"; return; fi
+      IFS=$'\t' read -r cg cw mg mw sp <<<"$(read_link_lspci "$p")"
+      if link_ok "$cg" "$cw" "$mg" "$mw" "$sp"; then printf '%s\t%s\t%s\t%s\t%s\n' "${cg:-?}" "${cw:-?}" "${mg:-?}" "${mw:-?}" "${sp:-?}"; return; fi
     fi
     local next; next="$(readlink -f "$path/..")" || break
     [[ "$next" == "$path" ]] && break
     path="$next"
   done
-  echo "? ? ? ? ?"
+  printf '?\t?\t?\t?\t?\n'
 }
 
 # ---------- GPU Collector (with upstream-aware slot + link info) ----------
@@ -254,14 +262,13 @@ collect_gpu(){
   if have nvidia-smi && TIMEOUT nvidia-smi -L >/dev/null 2>&1; then
     TIMEOUT nvidia-smi --query-gpu=index,name,serial,bus_id,vbios_version,temperature.gpu,power.draw,power.limit,driver_version \
       --format=csv,noheader,nounits 2>/dev/null \
-    | awk -F', *' 'NF>=9{ s=$3; if(s=="N/A"||s=="") s=$4; gsub(/00000000:/,"",$4); tolower($4); printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",$1,$2,s,$4,$5,$6,$7,$8,$9); }' \
+    | awk -F', *' 'NF>=9{ s=$3; if(s=="N/A"||s=="") s=$4; $4=tolower($4); if($4 ~ /^0000[0-9a-f]{4}:/) sub(/^0000/,"",$4); printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",$1,$2,s,$4,$5,$6,$7,$8,$9); }' \
     | while IFS=$'\t' read -r idx name serial bus vbios temp pwr_draw pwr_lim driver; do
-        up="$(nearest_slot_for_bdf "$bus")"
-        slot="$(printf '%s\n' "$smbios_map" | jq -r --arg k "${up,,}" ' .[$k] // empty ')"
+        slot="$(nearest_slot_for_bdf "$bus" "$smbios_map")"
         [[ -z "$slot" ]] && slot="$(get_physical_slot_via_lspci "$bus")"
         [[ -z "$slot" ]] && slot="-"
-        read -r cg cw mg mw sp <<<"$(get_link_info "$bus")"
-        # 14 fields
+        IFS=$'\t' read -r cg cw mg mw sp <<<"$(get_link_info "$bus")"
+        # 15 fields
         printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
                "$idx" "$name" "${serial:-}" "$bus" "$slot" "${cg:-}" "${cw:-}" "${mg:-}" "${mw:-}" "${sp:-}" "${vbios:-}" "${temp:-?}" "${pwr_draw:-?}" "${pwr_lim:-?}" "${driver:-?}"
       done \
@@ -286,13 +293,12 @@ collect_gpu(){
           })'
   else
     lspci -Dnn | awk '/ (VGA|3D) .*NVIDIA/ {print $1"|"$0}' \
-    | awk -F'[|]' '{b=$1; sub(/^.*: /,"",$2); tolower(b); printf("%s\t%s\n", b, $2);}' \
+    | awk -F'[|]' '{b=tolower($1); sub(/^.*: /,"",$2); printf("%s\t%s\n", b, $2);}' \
     | while IFS=$'\t' read -r bus name; do
-        up="$(nearest_slot_for_bdf "$bus")"
-        slot="$(printf '%s\n' "$smbios_map" | jq -r --arg k "${up,,}" ' .[$k] // empty ')"
+        slot="$(nearest_slot_for_bdf "$bus" "$smbios_map")"
         [[ -z "$slot" ]] && slot="$(get_physical_slot_via_lspci "$bus")"
         [[ -z "$slot" ]] && slot="-"
-        read -r cg cw mg mw sp <<<"$(get_link_info "$bus")"
+        IFS=$'\t' read -r cg cw mg mw sp <<<"$(get_link_info "$bus")"
         # For lspci fallback, we don't have temp/power/driver easily
         printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
                "$bus" "$name" "$slot" "${cg:-}" "${cw:-}" "${mg:-}" "${mw:-}" "${sp:-}"
@@ -316,13 +322,15 @@ collect_storage(){ log "collect_storage"; lsblk -J -O -e7 | jq '{blockdevices: .
 
 collect_network(){
   log "collect_network"
-  local lhw ipj
-  if have lshw && $SUDO TIMEOUT lshw -short >/dev/null 2>&1; then
-    lhw=$($SUDO TIMEOUT lshw -json -class network 2>/dev/null || echo '[]')
-  else
-    lhw='[]'
+  local lhw='[]' ipj='[]' raw_lhw="" raw_ipj=""
+  if have lshw && TIMEOUT $SUDO lshw -short >/dev/null 2>&1; then
+    if raw_lhw="$(TIMEOUT $SUDO lshw -json -class network 2>/dev/null)" && printf '%s\n' "$raw_lhw" | jq -e . >/dev/null 2>&1; then
+      lhw="$raw_lhw"
+    fi
   fi
-  ipj=$(ip -j addr 2>/dev/null || echo '[]')
+  if raw_ipj="$(ip -j addr 2>/dev/null)" && printf '%s\n' "$raw_ipj" | jq -e . >/dev/null 2>&1; then
+    ipj="$raw_ipj"
+  fi
   printf '%s\n' "$lhw" | jq --argjson ip "$ipj" '
     def addr_for($name): ($ip[]? | select(.ifname==$name) | {mtu, operstate, addr_info}) // {};
     ( . // [] ) | map({ product, vendor, serial, businfo, logicalname, configuration, capabilities } + (addr_for(.logicalname)))'

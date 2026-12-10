@@ -5,8 +5,8 @@ Builds a bootable live ISO directly from a mounted USB root filesystem.
 This helper is standalone and does not require `install/rebuild-gpu-livefs.sh` first:
 
 - it copies the mounted root filesystem from a USB root into `/srv/live-build/gpu-test-rootfs`
-- it generalizes host-specific state such as machine-id, SSH host keys, logs, and shell history
-- it refreshes the live boot stack inside a chroot
+- it refreshes the live boot stack (`casper`, `initramfs-tools`, `network-manager`, `openssh-server`) inside an isolated chroot (tmpfs `/run` + temporary `policy-rc.d`)
+- it generalizes host-specific state (machine-id, SSH host keys, apt archives, logs, and shell history) after chroot package installation
 - it builds a SquashFS payload and stages a GRUB live layout
 - it emits a bootable ISO under `/srv/iso/gpu-test.iso`
 
@@ -54,6 +54,7 @@ The script also writes a small metadata file beside the ISO:
 
 ## Operational Notes
 
-- The generated live ISO boots via `casper`.
+- The generated live ISO boots via `casper` (without conflicting Debian `live-boot`/`live-config` packages).
+- Before wiping `/srv/live-build/gpu-test-rootfs`, the script verifies no chroot mounts remain attached.
 - The helper stages a minimal GRUB live layout under `/srv/live-build/gpu-test-iso-staging`.
 - The resulting image is meant for bootable media, not for modifying the source USB root.

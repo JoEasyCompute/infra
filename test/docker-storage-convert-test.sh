@@ -7,7 +7,7 @@ CONVERTER="${SCRIPT_DIR}/../install/docker-storage-layout-convert.sh"
 
 if [[ ${1:-} != --case ]]; then
     failures=0
-    for case_name in runpod-to-default default-to-runpod dry-run-default dry-run-runpod late-collision symlink-collision reserved-directory; do
+    for case_name in runpod-to-default default-to-runpod dry-run-default dry-run-runpod late-collision symlink-collision reserved-directory detect-none detect-unknown-bind; do
         if bash "$0" --case "$case_name"; then
             echo "PASS: $case_name"
         else
@@ -43,11 +43,30 @@ printf '# unrelated entry\nUUID=os / ext4 defaults 0 1\n' > "$FSTAB"
 # A symlink exposes the volume; remounting hides the underlying directory just
 # like a real mount. No mount, systemctl, or privileged command is ever invoked.
 mountpoint() { [[ $1 == -q && -L $2 ]]; }
-systemctl() { [[ $1 == is-active || $1 == stop || $1 == start ]]; }
+systemctl() { [[ $1 == is-active || $1 == is-enabled || $1 == stop || $1 == start || $1 == daemon-reload ]]; }
 findmnt() {
     local target=${!#}
     [[ -L "$target" ]] || return 1
-    readlink "$target"
+    local resolved vol_real
+    resolved=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$target")
+    vol_real=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$VOLUME")
+    local fsroot="/"
+    if [[ "$resolved" == "$vol_real" ]]; then
+        fsroot="/"
+    elif [[ "$resolved" == "$vol_real/"* ]]; then
+        fsroot="/${resolved#"$vol_real/"}"
+    else
+        fsroot="$resolved"
+    fi
+    local source="/dev/mock/runtime"
+    if [[ "$fsroot" != "/" ]]; then
+        source="${source}[${fsroot}]"
+    fi
+    if [[ "$*" == *"SOURCE,FSROOT"* ]]; then
+        printf '%s %s\n' "$source" "$fsroot"
+    else
+        printf '%s\n' "$source"
+    fi
 }
 umount() {
     [[ $# == 1 && $1 == "$TEST_ROOT/"* && -L $1 ]] || return 1
@@ -85,6 +104,20 @@ with open(path, 'w') as handle:
     handle.writelines(line for line in lines if not re.search(r'\s' + re.escape(target) + r'\s', line))
 PY
 }
+
+    if [[ "$case_name" == detect-none ]]; then
+        [[ $(detect_layout) == none ]] || { echo "Expected none, got $(detect_layout)" >&2; exit 1; }
+        exit 0
+    fi
+    if [[ "$case_name" == detect-unknown-bind ]]; then
+        mkdir -p "$VOLUME/docker"
+        ln -s "$VOLUME/docker" "$DOCKER_MOUNTPOINT"
+        ln -s "$VOLUME/containerd" "$CONTAINERD_MOUNTPOINT"
+        printf '%s %s none bind,nofail 0 0\n' "$VOLUME/docker" "$DOCKER_MOUNTPOINT" >> "$FSTAB"
+        printf '%s %s none bind,nofail 0 0\n' "$VOLUME/containerd" "$CONTAINERD_MOUNTPOINT" >> "$FSTAB"
+        [[ $(detect_layout) == unknown ]] || { echo "Expected unknown, got $(detect_layout)" >&2; exit 1; }
+        exit 0
+    fi
 
 layout=default
 case "$case_name" in
@@ -170,9 +203,12 @@ case "$case_name" in
         cmp "$TEST_ROOT/original-fstab" "$FSTAB".layout-convert.*.bak
         if [[ $layout == runpod ]]; then
             expected_root=$DEFAULT_DOCKER_DATA_DIR
+            [[ $(detect_layout) == default ]] || { echo "Expected detected layout default, got $(detect_layout)" >&2; exit 1; }
             [[ $(fstab_line_for_target "$CONTAINER_RUNTIME_MOUNT") == "/images/runtime.img  $CONTAINER_RUNTIME_MOUNT  xfs  loop,noatime,prjquota  0  2" ]]
         else
             expected_root=$DOCKER_MOUNTPOINT
+            [[ ! -e "$VOLUME/docker" ]] || { echo "Leftover $VOLUME/docker directory after default-to-runpod" >&2; exit 1; }
+            [[ $(detect_layout) == runpod ]] || { echo "Expected detected layout runpod, got $(detect_layout)" >&2; exit 1; }
             [[ $(fstab_line_for_target "$DOCKER_MOUNTPOINT") == "UUID=runtime  $DOCKER_MOUNTPOINT  xfs  defaults,noatime,prjquota  0  2" ]]
         fi
         python3 - "$DAEMON_JSON" "$expected_root" <<'PY'

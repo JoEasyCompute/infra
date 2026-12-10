@@ -2,8 +2,7 @@
 Description=Run GPU watchdog periodically
 
 [Timer]
-OnBootSec=5min
-OnUnitActiveSec=5min
+OnCalendar=*:0/5
 Persistent=true
 
 [Install]

@@ -10,6 +10,7 @@ import tempfile
 
 
 PCI = Path("/sys/bus/pci/devices")
+PCI_SLOTS = Path("/sys/bus/pci/slots")
 BDF = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
 GPU_FIELDS = (
     ("uuid", "uuid"), ("pci.bus_id", "bdf"), ("name", "model"),
@@ -66,10 +67,15 @@ def probe(args, timeout=8, limit=2 * 1024 * 1024):
     """Cap retained output and use a deadline for each external command."""
     try:
         with tempfile.TemporaryFile() as output:
-            result = subprocess.run(
-                args, stdout=output, stderr=subprocess.STDOUT, timeout=timeout,
-                stdin=subprocess.DEVNULL, check=False,
-            )
+            try:
+                result = subprocess.run(
+                    args, stdout=output, stderr=subprocess.STDOUT, timeout=timeout,
+                    stdin=subprocess.DEVNULL, check=False,
+                )
+            except FileNotFoundError:
+                return "missing", ""
+            except subprocess.TimeoutExpired:
+                return "timeout", ""
             truncated = output.tell() > limit
             if truncated:
                 output.seek(-limit, 2)
@@ -77,10 +83,6 @@ def probe(args, timeout=8, limit=2 * 1024 * 1024):
             else:
                 output.seek(0)
             data = output.read(limit).decode(errors="replace")
-    except FileNotFoundError:
-        return "missing", ""
-    except subprocess.TimeoutExpired:
-        return "timeout", ""
     except OSError as exc:
         return "error", str(exc)
     if result.returncode:
@@ -156,6 +158,19 @@ def aer_counters(device):
     return counters
 
 
+def physical_slot(device):
+    target = device.name.rsplit(".", 1)[0].lower()
+    if PCI_SLOTS.is_dir():
+        try:
+            for entry in sorted(PCI_SLOTS.iterdir()):
+                address = read(entry / "address")
+                if address and address.lower() == target:
+                    return entry.name
+        except OSError:
+            pass
+    return read(device / "physical_slot")
+
+
 def device_info(device):
     driver = device / "driver"
     service = Path("/sys/bus/pci_express/drivers/aer") / f"{device.name}:pcie002"
@@ -166,7 +181,7 @@ def device_info(device):
         "aer_service": service.is_symlink(),
         "link_speed": read(device / "current_link_speed"),
         "link_width": read(device / "current_link_width"),
-        "slot": read(device / "physical_slot"),
+        "slot": physical_slot(device),
     }
 
 
@@ -211,16 +226,23 @@ def osc_state(boot):
     """Read this boot's _OSC lines once; they are logged in the first seconds of boot."""
     if boot in _OSC_CACHE:
         return _OSC_CACHE[boot]
-    stat = read(Path("/proc/stat")) or ""
-    started = next((int(line.split()[1]) for line in stat.splitlines() if line.startswith("btime ")), None)
-    if started is None:
-        return None
-    status, output = probe(["journalctl", "-k", "-b", "0", "--no-pager", "-o", "cat",
-                            "--until", journal_time(utc(started + 300), round_up=True)], timeout=12)
+    status, output = probe(
+        ["journalctl", "-k", "-b", "0", "--no-pager", "-o", "cat", "--grep=_OSC"],
+        timeout=12,
+    )
+    if status == "error" and ("--grep" in output or "pcre" in output.lower() or "unrecognized" in output.lower()):
+        args = ["journalctl", "-k", "-b", "0", "--no-pager", "-o", "cat"]
+        stat = read(Path("/proc/stat")) or ""
+        started = next((int(line.split()[1]) for line in stat.splitlines() if line.startswith("btime ")), None)
+        if started is not None:
+            args += ["--until", journal_time(utc(started + 300), round_up=True)]
+        status, output = probe(args, timeout=12)
     if status not in ("ok", "truncated"):
         return None
-    _OSC_CACHE[boot] = osc_summary(output)
-    return _OSC_CACHE[boot]
+    summary = osc_summary(output)
+    if summary is not None or status == "ok":
+        _OSC_CACHE[boot] = summary
+    return summary
 
 
 def unbound_reason(osc):

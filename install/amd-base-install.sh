@@ -22,20 +22,6 @@
 # set -u catches unbound variables. set -o pipefail catches pipe failures.
 set -uo pipefail
 
-# --- Logging ----------------------------------------------------
-LOG_DIR="/var/log/amd-node-install"
-sudo mkdir -p "${LOG_DIR}" && sudo chmod 777 "${LOG_DIR}"
-LOG_FILE="${LOG_DIR}/install-$(date +%Y%m%d-%H%M%S).log"
-exec > >(tee -a "${LOG_FILE}") 2> >(tee -a "${LOG_FILE}" >&2)
-
-echo "================================================================"
-echo " AMD GPU Node Installation Script  (v2.0 -- 2026-03-15)"
-echo " Target: Any ROCm-compatible AMD GPU"
-echo " Log: ${LOG_FILE}"
-echo " Started: $(date)"
-echo "================================================================"
-echo ""
-
 # --- Color helpers -----------------------------------------------
 RED='\033[0;31m'; YELLOW='\033[1;33m'; GREEN='\033[0;32m'
 CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
@@ -98,7 +84,9 @@ EOF
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --rocm)      ROCM_VERSION="$2"; shift 2 ;;
+        --rocm)
+            [[ $# -ge 2 ]] || error "--rocm requires a value"
+            ROCM_VERSION="$2"; shift 2 ;;
         --yes)       NON_INTERACTIVE=true; shift ;;
         --replace-gpu-stack) REPLACE_GPU_STACK=true; shift ;;
         --freeze-gpu-stack) FREEZE_GPU_STACK=true; shift ;;
@@ -112,6 +100,20 @@ done
 if [[ "${FREEZE_GPU_STACK}" == true ]] && [[ "${UNFREEZE_GPU_STACK}" == true ]]; then
     error "--freeze-gpu-stack and --unfreeze-gpu-stack are mutually exclusive"
 fi
+
+# --- Logging ----------------------------------------------------
+LOG_DIR="/var/log/amd-node-install"
+sudo mkdir -p "${LOG_DIR}" && sudo chmod 777 "${LOG_DIR}"
+LOG_FILE="${LOG_DIR}/install-$(date +%Y%m%d-%H%M%S).log"
+exec > >(tee -a "${LOG_FILE}") 2> >(tee -a "${LOG_FILE}" >&2)
+
+echo "================================================================"
+echo " AMD GPU Node Installation Script  (v2.0 -- 2026-03-15)"
+echo " Target: Any ROCm-compatible AMD GPU"
+echo " Log: ${LOG_FILE}"
+echo " Started: $(date)"
+echo "================================================================"
+echo ""
 
 # ================================================================
 # STEP 1 -- Detect Ubuntu Version
@@ -371,7 +373,7 @@ confirm_install() {
     fi
 
     if [[ "${FREEZE_GPU_STACK}" == true || "${UNFREEZE_GPU_STACK}" == true ]]; then
-        warn "AMD nodes already use repo pinning (`/etc/apt/preferences.d/rocm-pin-600`) to control package selection."
+        warn "AMD nodes already use repo pinning (/etc/apt/preferences.d/rocm-pin-600) to control package selection."
         warn "The freeze/unfreeze flags are accepted for orchestration symmetry, but no apt-mark hold/unhold action is performed on AMD."
         warn "Use install/amd-stack-pin.sh --status to inspect the current pin or --reset to restore it."
     fi
@@ -628,7 +630,7 @@ install_rocm_repos() {
         ROCM_REPO_URL="deb [arch=amd64 signed-by=${ROCM_KEYRING}] https://stable.repo.amd.com/rocm/core/packages/ubuntu${UBUNTU_VERSION_ID/./} stable main"
         ROCM_DRIVER_REPO_URL="deb [arch=amd64 signed-by=${DRIVER_KEYRING}] https://repo.radeon.com/amdgpu/${AMDGPU_BUILD_VERSION}/ubuntu ${UBUNTU_CODENAME} main"
     elif [[ "${UBUNTU_VERSION_ID}" == "26.04" ]]; then
-        DRIVER_KEYRING="/etc/apt/keyrings/amdrocm.gpg"
+        DRIVER_KEYRING="/etc/apt/keyrings/rocm.gpg"
         ROCM_KEYRING="/etc/apt/keyrings/amdrocm.gpg"
         ROCM_KEY_URL="https://repo.amd.com/rocm/packages/gpg/rocm.gpg"
         ROCM_REPO_URL="deb [arch=amd64 signed-by=${ROCM_KEYRING}] https://repo.amd.com/rocm/packages-multi-arch/ubuntu2604 stable main"
@@ -646,8 +648,8 @@ install_rocm_repos() {
     success "GPG key installed -> ${ROCM_KEYRING}"
 
     # The AMDGPU driver repository uses the repo.radeon.com signing key;
-    # ROCm 10 uses the separate stable.repo.amd.com key above.
-    if [[ "${ROCM_VERSION}" == "10.0.0" ]]; then
+    # ROCm 10 and Ubuntu 26.04 preview use a separate repo.amd.com key above.
+    if [[ "${DRIVER_KEYRING}" != "${ROCM_KEYRING}" ]]; then
         info "Downloading AMDGPU driver repository GPG key..."
         local key_tmp_dir
         key_tmp_dir=$(mktemp -d)
@@ -810,11 +812,18 @@ install_amd_stack() {
         || error "ROCm stack install failed -- check apt output above"
     success "ROCm stack installed"
 
-    # Add current user to required groups for GPU device access
-    info "Adding ${USER} to 'render' and 'video' groups..."
-    sudo usermod -a -G render,video "${USER}" \
-        || warn "Failed to add user to render/video groups -- add manually: sudo usermod -a -G render,video \$USER"
-    success "User groups updated (takes effect on next login)"
+    # Add target user to required groups for GPU device access
+    local target_user="${SUDO_USER:-${USER:-root}}"
+    if [[ "${target_user}" == "root" ]]; then
+        info "Running as root with no non-root SUDO_USER -- skipping render/video group update"
+    else
+        info "Adding ${target_user} to 'render' and 'video' groups..."
+        if sudo usermod -a -G render,video "${target_user}"; then
+            success "User groups updated for ${target_user} (takes effect on next login)"
+        else
+            warn "Failed to add ${target_user} to render/video groups -- add manually: sudo usermod -a -G render,video ${target_user}"
+        fi
+    fi
 }
 
 # ================================================================
@@ -832,17 +841,17 @@ configure_rocm_path() {
     export LD_LIBRARY_PATH="${rocm_root}/lib:${LD_LIBRARY_PATH:-}"
 
     # Persist across all future logins via /etc/profile.d/
-    sudo tee /etc/profile.d/rocm.sh > /dev/null << 'PROFEOF'
+    sudo tee /etc/profile.d/rocm.sh > /dev/null << PROFEOF
 # ROCm toolkit PATH -- added by base-install-amd.sh
-export PATH="/opt/rocm/bin:${PATH}"
-export LD_LIBRARY_PATH="/opt/rocm/lib:${LD_LIBRARY_PATH:-}"
+export PATH="${rocm_root}/bin:\${PATH}"
+export LD_LIBRARY_PATH="${rocm_root}/lib:\${LD_LIBRARY_PATH:-}"
 PROFEOF
     sudo chmod 644 /etc/profile.d/rocm.sh
 
     # HSA_OVERRIDE_GFX_VERSION is NOT needed for R9700 (gfx1201 is natively
     # recognized by ROCm 7.x). Document it anyway for reference.
     info "GPU arch will be auto-detected post-reboot via rocminfo"
-    success "ROCm PATH configured -- /opt/rocm/bin added for all users"
+    success "ROCm PATH configured -- ${rocm_root}/bin added for all users"
 }
 
 
@@ -988,6 +997,8 @@ install_bandwidth_test() {
     # Verify it is present and document its location.
     if command -v rocm-bandwidth-test &>/dev/null; then
         success "rocm-bandwidth-test: available at $(command -v rocm-bandwidth-test)"
+    elif [[ -x /opt/rocm/core-10.0/bin/rocm-bandwidth-test ]]; then
+        success "rocm-bandwidth-test: available at /opt/rocm/core-10.0/bin/rocm-bandwidth-test"
     elif [[ -x /opt/rocm/bin/rocm-bandwidth-test ]]; then
         success "rocm-bandwidth-test: available at /opt/rocm/bin/rocm-bandwidth-test"
     else
@@ -1024,7 +1035,8 @@ validate_install() {
     # rocm-smi (analogous to nvidia-smi)
     if command -v rocm-smi &>/dev/null && rocm-smi &>/dev/null; then
         local gpu_count
-        gpu_count=$(rocm-smi --showid 2>/dev/null | grep -c "GPU\[" || echo "?")
+        gpu_count=$(rocm-smi --showid 2>/dev/null | grep -c 'GPU\[' || true)
+        gpu_count="${gpu_count:-0}"
         success "rocm-smi: ${gpu_count} GPU(s) detected"
         rocm-smi --showproductname 2>/dev/null | grep -v "^$" | sed 's/^/  /' || true
     else
@@ -1032,13 +1044,13 @@ validate_install() {
     fi
 
     # rocminfo -- shows GPU topology and gfx arch
-    if command -v rocminfo &>/dev/null; then
+    if command -v rocminfo &>/dev/null && rocminfo &>/dev/null; then
         local gfx_arches
-        gfx_arches=$(rocminfo 2>/dev/null | grep -oP 'gfx\d+' | sort -u | tr '
-' ' ' || echo "unknown")
+        gfx_arches=$(rocminfo 2>/dev/null | grep -oP 'gfx[0-9a-f]+' | sort -u | tr '\n' ' ' | sed 's/[[:space:]]*$//' || true)
+        [[ -n "${gfx_arches}" ]] || gfx_arches="unknown"
         success "rocminfo: GPU arch(es) detected: ${gfx_arches}"
     else
-        warn "rocminfo not available (reboot required)"; (( warnings++ )) || true
+        warn "rocminfo not available or operational (reboot required)"; (( warnings++ )) || true
     fi
 
     # DKMS build status for amdgpu
@@ -1056,10 +1068,13 @@ validate_install() {
     fi
 
     # Group membership
-    if groups "${USER}" 2>/dev/null | grep -qw render; then
-        success "User groups: ${USER} is in 'render' group"
+    local target_user="${SUDO_USER:-${USER:-root}}"
+    if [[ "${target_user}" == "root" ]]; then
+        info "User groups: running as root -- skipping render group check"
+    elif groups "${target_user}" 2>/dev/null | grep -qw render; then
+        success "User groups: ${target_user} is in 'render' group"
     else
-        warn "User ${USER} not yet in 'render' group -- effective after next login"
+        warn "User ${target_user} not yet in 'render' group -- effective after next login"
         (( warnings++ )) || true
     fi
 
@@ -1150,8 +1165,8 @@ uninstall_node() {
 
     local pkgs_to_remove
     pkgs_to_remove=$(dpkg -l 2>/dev/null \
-        | grep -P '^ii\s+(amdgpu|amdgpu-install|amdrocm|rocm|hip-|hsa-|miopen|rocblas|rocfft|roc|comgr|hipsparse|hipblas|rocthrust|rocsparse|rocsolver|rocrand|rocprim|hipcub|hipfft|hiprtc|hipblaslt|smartmontools|ioping)' \
-        | awk '{print $2}' | tr '\n' ' ')
+        | grep -P '^[ih]i\s+(amdgpu|amdgpu-install|amdrocm|rocm|hip-|hsa-|miopen|rocblas|rocfft|comgr|hipsparse|hipblas|rocthrust|rocsparse|rocsolver|rocrand|rocprim|hipcub|hipfft|hiprtc|hipblaslt|smartmontools|ioping)' \
+        | awk '{print $2}' | tr '\n' ' ' || true)
 
     if [[ -n "${pkgs_to_remove}" ]]; then
         echo "  Packages to remove:"
@@ -1169,7 +1184,7 @@ uninstall_node() {
     section "Cleaning DKMS Entries"
     if command -v dkms &>/dev/null; then
         local dkms_entries
-        dkms_entries=$(dkms status 2>/dev/null | grep -i amdgpu | awk -F'[,: ]+' '{print $1"/"$2}' || true)
+        dkms_entries=$(dkms status 2>/dev/null | grep -i amdgpu | awk -F'[,/: ]+' '{print $1"/"$2}' | sort -u || true)
         if [[ -n "${dkms_entries}" ]]; then
             while IFS= read -r entry; do
                 [[ -z "${entry}" ]] && continue
@@ -1184,17 +1199,24 @@ uninstall_node() {
         info "dkms not installed -- skipping"
     fi
 
-    # -- 3. Remove built kernel module files ----------------------
-    section "Removing Kernel Module Files"
-    local ko_count
-    ko_count=$(sudo find /lib/modules -name "amdgpu*.ko*" 2>/dev/null | wc -l)
+    # -- 3. Remove built DKMS/extra kernel module files -----------
+    # Never touch stock Ubuntu in-tree modules under /lib/modules/*/kernel/.
+    section "Removing DKMS Kernel Module Files"
+    local -a dkms_ko_dirs=()
+    local ko_dir ko_count=0
+    for ko_dir in /lib/modules/*/updates/dkms /lib/modules/*/extra; do
+        [[ -d "${ko_dir}" ]] && dkms_ko_dirs+=("${ko_dir}")
+    done
+    if (( ${#dkms_ko_dirs[@]} > 0 )); then
+        ko_count=$(sudo find "${dkms_ko_dirs[@]}" -name "amdgpu*.ko*" 2>/dev/null | wc -l)
+    fi
     if (( ko_count > 0 )); then
-        info "Found ${ko_count} amdgpu .ko file(s) -- removing..."
-        sudo find /lib/modules -name "amdgpu*.ko*" -delete 2>/dev/null || true
+        info "Found ${ko_count} DKMS/extra amdgpu .ko file(s) -- removing..."
+        sudo find "${dkms_ko_dirs[@]}" -name "amdgpu*.ko*" -delete 2>/dev/null || true
         sudo depmod -a
-        success "Kernel module files removed and module map rebuilt"
+        success "DKMS/extra kernel module files removed and module map rebuilt"
     else
-        info "No amdgpu .ko files found -- already clean"
+        info "No DKMS/extra amdgpu .ko files found -- already clean"
     fi
 
     # -- 4. Remove /opt/rocm if still present ---------------------
@@ -1289,7 +1311,7 @@ uninstall_node() {
     section "Uninstall Verification"
     local remaining
     remaining=$(dpkg -l 2>/dev/null \
-        | grep -P '^ii\s+(amdgpu|rocm|hip-|hsa-|miopen|rocblas)' \
+        | grep -P '^[ih]i\s+(amdgpu|amdrocm|rocm|hip-|hsa-|miopen|rocblas)' \
         | awk '{print $2}' | tr '\n' ' ' || true)
 
     if [[ -n "${remaining}" ]]; then
@@ -1353,12 +1375,14 @@ uninstall_node() {
 # Disable SSH password authentication only after installing the login user's key.
 finalize_ssh_access() {
     section "Final Step -- SSH Key Authentication"
-    local target_user target_home target_group ssh_dir keys key_tmp config_tmp backup effective peer
+    local target_user target_home target_group ssh_dir keys key_tmp config_tmp backup effective peer ssh_active
     local config="/etc/ssh/sshd_config"
     local access_key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG3WsgbyzKCqXrdZJyWiRA/SHPC1nGAfs6bvnj7K/PZ9 ezc@local'
     target_user="${SUDO_USER:-${USER:-}}"
-    [[ -n "${target_user}" && "${target_user}" != root ]] \
-        || error "SSH password login was not changed. Run the installer via sudo from the intended non-root login account."
+    if [[ -z "${target_user}" || "${target_user}" == root ]]; then
+        warn "SSH password login was not changed (no non-root target user; SUDO_USER is unset). Run via sudo from the intended non-root login account to disable SSH password login."
+        return 0
+    fi
     target_home=$(getent passwd "${target_user}" | awk -F: '{print $6}')
     [[ "${target_home}" == /* && -d "${target_home}" ]] || error "Cannot resolve the SSH user's home directory"
     target_group=$(id -gn "${target_user}") || error "Cannot resolve the SSH user's group"
@@ -1367,11 +1391,14 @@ finalize_ssh_access() {
     ssh_dir="${target_home}/.ssh"
     keys="${ssh_dir}/authorized_keys"
     key_tmp=$(mktemp) || error "Cannot create key staging file"
-    if [[ -f "${keys}" ]]; then
+    if sudo test -f "${keys}"; then
         sudo cat "${keys}" > "${key_tmp}" || { rm -f "${key_tmp}"; error "Cannot read authorized_keys"; }
     fi
     if ! grep -Fxq "${access_key}" "${key_tmp}"; then
-        printf '\n%s\n' "${access_key}" >> "${key_tmp}"
+        if [[ -s "${key_tmp}" && -n "$(tail -c 1 "${key_tmp}")" ]]; then
+            printf '\n' >> "${key_tmp}"
+        fi
+        printf '%s\n' "${access_key}" >> "${key_tmp}"
     fi
     sudo install -d -m 0700 -o "${target_user}" -g "${target_group}" "${ssh_dir}" \
         && sudo install -m 0600 -o "${target_user}" -g "${target_group}" "${key_tmp}" "${keys}" \
@@ -1418,11 +1445,17 @@ finalize_ssh_access() {
         rm -f "${config_tmp}" "${backup}"
         error "SSH Match rules or AuthorizedKeysFile override key-only access for ${target_user}; original configuration retained"
     fi
+    ssh_active=false
+    if sudo systemctl is-active --quiet ssh 2>/dev/null; then
+        ssh_active=true
+    fi
     if ! sudo install -m 0644 -o root -g root "${config_tmp}" "${config}" \
         || ! sudo /usr/sbin/sshd -t \
-        || ! sudo systemctl reload ssh; then
+        || { [[ "${ssh_active}" == true ]] && ! sudo systemctl reload ssh; }; then
         sudo install -m 0644 -o root -g root "${backup}" "${config}" || error "SSH rollback failed; backup is ${backup}"
-        sudo systemctl reload ssh || warn "Could not reload restored SSH configuration"
+        if [[ "${ssh_active}" == true ]]; then
+            sudo systemctl reload ssh || warn "Could not reload restored SSH configuration"
+        fi
         rm -f "${config_tmp}" "${backup}"
         error "SSH change failed; previous configuration restored"
     fi

@@ -275,7 +275,7 @@ A placeholder is written with clear instructions. The user is prompted to either
 
 ```bash
 # After reboot, detect your GPU arch:
-rocminfo | grep -oP 'gfx[0-9]+' | sort -u
+rocminfo | grep -oP 'gfx[0-9a-f]+' | sort -u
 
 # Then update the placeholder:
 sudo sed -i 's/PYTORCH_ROCM_ARCH=.*/PYTORCH_ROCM_ARCH="gfx1201"/' /etc/profile.d/rocm.sh
@@ -314,7 +314,7 @@ rocm-smi
 rocminfo | grep "Marketing Name"
 
 # Confirm arch detected (use this output to verify PYTORCH_ROCM_ARCH)
-rocminfo | grep -oP 'gfx[0-9]+' | sort -u
+rocminfo | grep -oP 'gfx[0-9a-f]+' | sort -u
 
 # Confirm DKMS module loaded
 dkms status | grep amdgpu
@@ -327,7 +327,7 @@ rocm-bandwidth-test -a
 If `PYTORCH_ROCM_ARCH` was set to `PLACEHOLDER` during install (first run before reboot), update it now:
 ```bash
 # Get your arch
-ARCH=$(rocminfo | grep -oP 'gfx[0-9]+' | sort -u | tr '\n' ';' | sed 's/;$//')
+ARCH=$(rocminfo | grep -oP 'gfx[0-9a-f]+' | sort -u | tr '\n' ';' | sed 's/;$//')
 echo "Detected: $ARCH"
 
 # Update the profile
@@ -364,7 +364,7 @@ For Ubuntu 26.04, substitute `rocm7.13` in the pip index URL and `ubuntu26.04` i
 pip install vllm
 
 # llama.cpp — HIP backend (arch auto-detected from rocminfo)
-ARCH=$(rocminfo | grep -oP 'gfx[0-9]+' | sort -u | tr '\n' ',' | sed 's/,$//')
+ARCH=$(rocminfo | grep -oP 'gfx[0-9a-f]+' | sort -u | tr '\n' ',' | sed 's/,$//')
 cmake -B build -DGGML_HIP=ON -DAMDGPU_TARGETS="${ARCH}" ..
 cmake --build build --config Release
 
@@ -379,7 +379,7 @@ cmake --build build --config Release
 The `--uninstall` path performs a full clean removal and restores the system to its pre-install state:
 
 - Purges all `amdgpu`, `rocm`, `hip-*`, `hsa-*`, `miopen`, `rocblas`, and related packages
-- Removes all `amdgpu` DKMS entries and built `.ko` files, rebuilds module map
+- Removes `amdgpu` DKMS entries and out-of-tree `.ko` files under `updates/dkms` and `extra` (preserving stock Ubuntu inbox `amdgpu.ko` modules), then rebuilds the module map
 - Removes `/opt/rocm`
 - Removes `/etc/profile.d/rocm.sh` (PATH, LD_LIBRARY_PATH, PYTORCH_ROCM_ARCH, etc.)
 - Removes `/etc/apt/sources.list.d/amdgpu.list`, `rocm.list`
@@ -401,8 +401,8 @@ The `--uninstall` path performs a full clean removal and restores the system to 
 | `/etc/apt/sources.list.d/amdgpu.list` | AMDGPU driver repo (build number URL) |
 | `/etc/apt/sources.list.d/rocm.list` | ROCm software repo (version string URL) |
 | `/etc/apt/preferences.d/rocm-pin-600` | AMD repo priority pin |
-| `/etc/apt/keyrings/rocm.gpg` | AMD GPG signing key |
-| `/opt/rocm/` | ROCm installation root |
+| `/etc/apt/keyrings/rocm.gpg` (and `amdrocm.gpg` on Ubuntu 26.04 / ROCm 10.0.0) | AMD GPG signing key(s) |
+| `/opt/rocm/` (or `/opt/rocm/core-10.0/` for ROCm 10.0.0) | ROCm installation root |
 | `/opt/rocm/bin/rocm-smi` | GPU status tool |
 | `/opt/rocm/bin/rocminfo` | GPU topology and arch info |
 | `/opt/rocm/bin/rocm-bandwidth-test` | Bandwidth test |

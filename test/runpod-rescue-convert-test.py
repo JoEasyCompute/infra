@@ -120,5 +120,57 @@ cleanup
             self.assertIn('UUID=test-docker-uuid /var/lib/docker xfs defaults,noatime,prjquota,nofail 0 0', fstab)
             self.assertEqual(fstab.count('/var/lib/docker/containerd /var/lib/containerd'), 1)
 
+    def test_linear_segments_accepts_multi_segment_linear(self):
+        for segments, expected_ok in [
+            ('  linear\n', True),
+            ('  linear\n  linear\n', True),
+            ('  striped\n', False),
+            ('  linear\n  raid1\n', False),
+            ('', False),
+        ]:
+            with self.subTest(segments=segments):
+                escaped = segments.replace("'", "'\"'\"'")
+                result = self.run_function(f"assert_linear_segments '{escaped}'")
+                self.assertEqual(result.returncode == 0, expected_ok, result.stderr)
+
+    def test_verify_target_fstab_uses_valid_findmnt_flags(self):
+        script_text = SCRIPT.read_text()
+        self.assertNotIn('--target-prefix', script_text)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / 'etc').mkdir(parents=True)
+            (root / 'var/lib/docker').mkdir(parents=True)
+            (root / 'var/lib/containerd').mkdir(parents=True)
+            (root / 'etc/fstab').write_text(
+                'UUID=root / ext4 defaults 0 1\n'
+                'UUID=docker /var/lib/docker xfs defaults,noatime,prjquota,nofail 0 0\n'
+                '/var/lib/docker/containerd /var/lib/containerd none bind,nofail 0 0\n'
+            )
+            mock_findmnt = r'''
+findmnt() {
+    local tab="" target=""
+    while (( $# )); do
+        case "$1" in
+            --tab-file) tab="$2"; shift ;;
+            -M) target="$2"; shift ;;
+            -n) ;;
+            *) echo "unexpected findmnt flag: $1" >&2; return 2 ;;
+        esac
+        shift
+    done
+    [[ -f "$tab" ]] || return 1
+    if [[ -n "$target" ]]; then
+        awk -v t="$target" '$0 !~ /^[[:space:]]*#/ && NF >= 2 && $2 == t { found=1 } END { exit !found }' "$tab"
+    fi
+}
+'''
+            ok = self.run_function(mock_findmnt + f'verify_target_fstab "{root}"')
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+
+            (root / 'var/lib/containerd').rmdir()
+            missing_dir = self.run_function(mock_findmnt + f'verify_target_fstab "{root}"')
+            self.assertNotEqual(missing_dir.returncode, 0)
+            self.assertIn('Missing mountpoint directory', missing_dir.stderr)
+
 if __name__ == '__main__':
     unittest.main()

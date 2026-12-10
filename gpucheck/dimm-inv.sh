@@ -12,10 +12,12 @@ json_file=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --csv)
+            [[ $# -ge 2 ]] || { echo "Error: --csv requires an output file argument." >&2; exit 1; }
             csv_file="$2"
             shift 2
             ;;
         --json)
+            [[ $# -ge 2 ]] || { echo "Error: --json requires an output file argument." >&2; exit 1; }
             json_file="$2"
             shift 2
             ;;
@@ -100,8 +102,8 @@ awk '
 
     if (speed=="") speed="-"
     if (cfgspeed=="") cfgspeed="-"
-    if (speed ~ /[0-9]/)    { match(speed, /([0-9]+)/, m);    if (m[1]!="") speed=m[1]" MT/s" }
-    if (cfgspeed ~ /[0-9]/) { match(cfgspeed, /([0-9]+)/, m2); if (m2[1]!="") cfgspeed=m2[1]" MT/s" }
+    if (match(speed, /[0-9]+/))    { speed=substr(speed, RSTART, RLENGTH) " MT/s" }
+    if (match(cfgspeed, /[0-9]+/)) { cfgspeed=substr(cfgspeed, RSTART, RLENGTH) " MT/s" }
 
     ecc="-"
     if (dataw ~ /^[0-9]+$/ && totalw ~ /^[0-9]+$/) ecc = ((totalw+0)>(dataw+0)) ? "Yes" : "No"

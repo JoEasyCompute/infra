@@ -81,6 +81,7 @@ RESET_STATE=false
 RESUME=false        # set internally by the systemd resume service
 
 usage() {
+    local rc="${1:-0}"
     cat <<EOF
 Usage: sudo $0 [OPTIONS]
 
@@ -111,7 +112,7 @@ Examples:
   sudo $0 --status                  # check progress
   sudo $0 --reset-state             # start over
 EOF
-    exit 0
+    exit "${rc}"
 }
 
 SHOW_STATUS=false
@@ -161,6 +162,10 @@ load_config() {
         error "Saved config has conflicting freeze/unfreeze options"
         exit 1
     fi
+    if [[ -n "$FORCE_VG" && -n "$FORCE_DISK" ]]; then
+        error "Saved config has conflicting --vg and --disk options"
+        exit 1
+    fi
 }
 
 save_config() {
@@ -174,31 +179,35 @@ save_config() {
 }
 
 parse_args() {
-    local freeze_arg=false unfreeze_arg=false
+    local freeze_arg=false unfreeze_arg=false vg_arg=false disk_arg=false
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --non-interactive) NON_INTERACTIVE=true ;;
             --with-compose)    WITH_COMPOSE=true ;;
             --vg)
                 [[ $# -ge 2 ]] && validate_config_value FORCE_VG "$2" && [[ -n "$2" ]] || { echo "Invalid or missing --vg value" >&2; exit 1; }
-                FORCE_VG="$2"; shift ;;
+                FORCE_VG="$2"; FORCE_DISK=""; vg_arg=true; shift ;;
             --disk)
                 [[ $# -ge 2 ]] && validate_config_value FORCE_DISK "$2" && [[ -n "$2" ]] || { echo "Invalid or missing --disk value" >&2; exit 1; }
-                FORCE_DISK="$2"; shift ;;
+                FORCE_DISK="$2"; FORCE_VG=""; disk_arg=true; shift ;;
             --runpod-storage-layout) RUNPOD_STORAGE_LAYOUT=true ;;
             --freeze-gpu-stack) FREEZE_GPU_STACK=true; UNFREEZE_GPU_STACK=false; freeze_arg=true ;;
             --unfreeze-gpu-stack) UNFREEZE_GPU_STACK=true; FREEZE_GPU_STACK=false; unfreeze_arg=true ;;
             --reset-state)     RESET_STATE=true ;;
             --resume)          RESUME=true ;;
             --status)          SHOW_STATUS=true ;;
-            -h|--help) usage ;;
-            *) echo -e "${RED}[ERROR]${RESET} Unknown argument: $1" >&2; usage ;;
+            -h|--help) usage 0 ;;
+            *) echo -e "${RED}[ERROR]${RESET} Unknown argument: $1" >&2; usage 1 ;;
         esac
         shift
     done
 
     if [[ "$freeze_arg" == true && "$unfreeze_arg" == true ]]; then
         echo -e "${RED}[ERROR]${RESET} --freeze-gpu-stack and --unfreeze-gpu-stack are mutually exclusive" >&2
+        exit 1
+    fi
+    if [[ "$vg_arg" == true && "$disk_arg" == true ]]; then
+        echo -e "${RED}[ERROR]${RESET} --vg and --disk are mutually exclusive" >&2
         exit 1
     fi
 }
@@ -229,43 +238,6 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
-mkdir -p "${LOG_DIR}" "${STATE_DIR}"
-if [[ "$SHOW_STATUS" == false ]]; then
-    if [[ -L "$STATE_DIR" || "$(stat -c '%u:%a' "$STATE_DIR")" != 0:* ]]; then
-        echo "State directory must be root-owned and not a symlink: ${STATE_DIR}" >&2
-        exit 1
-    fi
-    chmod 700 "$STATE_DIR"
-fi
-
-# Log rotation
-_rotate_log() {
-    local logfile="$1" max_runs="$2"
-    [[ -f "$logfile" ]] || return 0
-    local delimiter="===== provision.sh started"
-    local run_count
-    run_count=$(grep -c "^${delimiter}" "$logfile" 2>/dev/null || echo 0)
-    if (( run_count >= max_runs )); then
-        python3 - "$logfile" "$((max_runs - 1))" "$delimiter" <<'PYEOF'
-import sys
-path, keep_str, delim = sys.argv[1], sys.argv[2], sys.argv[3]
-keep = int(keep_str)
-with open(path) as f:
-    content = f.read()
-blocks = content.split(delim)
-runs = blocks[1:]
-kept = runs[-keep:] if len(runs) >= keep else runs
-result = delim.join([""] + kept) if kept else ""
-with open(path, "w") as f:
-    f.write(result.lstrip("\n"))
-PYEOF
-    fi
-}
-
-_rotate_log "$LOG_FILE" "$LOG_MAX_RUNS"
-echo "===== provision.sh started at $(date) =====" >> "$LOG_FILE"
-_jlog "info" "INIT" "provision.sh started (resume=${RESUME})"
-
 # -----------------------------------------------------------------------------
 # State helpers
 # -----------------------------------------------------------------------------
@@ -283,24 +255,11 @@ state_set() {
 
 stage_done() { [[ "$(state_get "$1")" == "complete" ]]; }
 
-if [[ "$RESET_STATE" == true && "$SHOW_STATUS" == false ]]; then
-    rm -f "$CONFIG_FILE"
-    rm -f "$STATE_FILE"
-    rm -f "${STATE_DIR}/docker-install.state"
-    # Remove the completion sentinel so the resume service will re-arm correctly
-    rm -f "${STATE_DIR}/.provision_complete"
-    # Re-enable the resume service if it was disabled after a previous full run
-    if [[ -f "${RESUME_SERVICE_FILE}" ]]; then
-        systemctl enable "${RESUME_SERVICE}.service" 2>/dev/null || true
-    fi
-    info "All state cleared — provisioning will restart from stage1"
-fi
-
 # -----------------------------------------------------------------------------
-# --status mode
+# --status mode (read-only: before log rotation or appending run headers)
 # -----------------------------------------------------------------------------
 if [[ "$SHOW_STATUS" == true ]]; then
-    header "Provisioning Status"
+    echo -e "\n${BOLD}${CYAN}==> Provisioning Status${RESET}"
     echo -e "${BOLD}Host:${RESET}  $(hostname -s)"
     echo -e "${BOLD}Date:${RESET}  $(date)"
     echo
@@ -327,9 +286,57 @@ if [[ "$SHOW_STATUS" == true ]]; then
         done < "${STATE_DIR}/docker-install.state"
     fi
     echo
-    info "Log:      ${LOG_FILE}"
-    info "JSON log: ${JSONL_FILE}"
+    echo -e "${CYAN}[INFO]${RESET}  Log:      ${LOG_FILE}"
+    echo -e "${CYAN}[INFO]${RESET}  JSON log: ${JSONL_FILE}"
     exit 0
+fi
+
+mkdir -p "${LOG_DIR}" "${STATE_DIR}"
+if [[ -L "$STATE_DIR" || "$(stat -c '%u:%a' "$STATE_DIR")" != 0:* ]]; then
+    echo "State directory must be root-owned and not a symlink: ${STATE_DIR}" >&2
+    exit 1
+fi
+chmod 700 "$STATE_DIR"
+
+# Log rotation
+_rotate_log() {
+    local logfile="$1" max_runs="$2"
+    [[ -f "$logfile" ]] || return 0
+    local delimiter="===== provision.sh started"
+    local run_count
+    run_count=$(grep -c "^${delimiter}" "$logfile" 2>/dev/null) || run_count=0
+    if (( run_count >= max_runs )); then
+        python3 - "$logfile" "$((max_runs - 1))" "$delimiter" <<'PYEOF'
+import sys
+path, keep_str, delim = sys.argv[1], sys.argv[2], sys.argv[3]
+keep = int(keep_str)
+with open(path) as f:
+    content = f.read()
+blocks = content.split(delim)
+runs = blocks[1:]
+kept = runs[-keep:] if len(runs) >= keep else runs
+result = delim.join([""] + kept) if kept else ""
+with open(path, "w") as f:
+    f.write(result.lstrip("\n"))
+PYEOF
+    fi
+}
+
+_rotate_log "$LOG_FILE" "$LOG_MAX_RUNS"
+echo "===== provision.sh started at $(date) =====" >> "$LOG_FILE"
+_jlog "info" "INIT" "provision.sh started (resume=${RESUME})"
+
+if [[ "$RESET_STATE" == true ]]; then
+    rm -f "$CONFIG_FILE"
+    rm -f "$STATE_FILE"
+    rm -f "${STATE_DIR}/docker-install.state"
+    # Remove the completion sentinel so the resume service will re-arm correctly
+    rm -f "${STATE_DIR}/.provision_complete"
+    # Re-enable the resume service if it was disabled after a previous full run
+    if [[ -f "${RESUME_SERVICE_FILE}" ]]; then
+        systemctl enable "${RESUME_SERVICE}.service" 2>/dev/null || true
+    fi
+    info "All state cleared — provisioning will restart from stage1"
 fi
 
 # -----------------------------------------------------------------------------
@@ -493,6 +500,14 @@ if ! stage_done "stage1_driver"; then
     # execution stops here; resume service picks up after reboot
 fi
 
+verify_bind_mount() {
+    local target="$1" expected="$2"
+    local target_id expected_id
+    target_id=$(stat -c '%d:%i' "$target" 2>/dev/null) || return 1
+    expected_id=$(stat -c '%d:%i' "$expected" 2>/dev/null) || return 1
+    [[ -n "$target_id" && "$target_id" == "$expected_id" ]]
+}
+
 # -----------------------------------------------------------------------------
 # STAGE 2 — Docker + NVIDIA toolkit (docker-install.sh)
 # -----------------------------------------------------------------------------
@@ -516,6 +531,7 @@ if ! stage_done "stage2_docker"; then
     # rather than letting fulltest run against root.
     if [[ "$RUNPOD_STORAGE_LAYOUT" == true ]]; then
         if ! mountpoint -q /var/lib/docker 2>/dev/null; then
+            state_set "stage2_docker" "failed"
             error "  /var/lib/docker is not a mountpoint — RunPod storage layout failed"
             error "  Reset and re-run: sudo ${PROVISION_DIR}/provision.sh --reset-state --runpod-storage-layout"
             exit 1
@@ -523,20 +539,22 @@ if ! stage_done "stage2_docker"; then
         success "Container runtime volume mounted: $(df -h /var/lib/docker | awk 'NR==2{print $2" total, "$4" free"}')"
 
         if ! mountpoint -q /var/lib/containerd 2>/dev/null; then
+            state_set "stage2_docker" "failed"
             error "  /var/lib/containerd is not a mountpoint — RunPod storage layout failed"
             error "  Reset and re-run: sudo ${PROVISION_DIR}/provision.sh --reset-state --runpod-storage-layout"
             exit 1
         fi
 
-        src=$(findmnt -n -o SOURCE --target /var/lib/containerd 2>/dev/null || true)
         expected="/var/lib/docker/containerd"
-        if [[ "$src" != "$expected" ]]; then
-            error "  /var/lib/containerd source mismatch — expected ${expected}, got ${src:-'(unknown)'}"
+        if ! verify_bind_mount /var/lib/containerd "$expected"; then
+            src=$(findmnt -n -o SOURCE --target /var/lib/containerd 2>/dev/null || true)
+            state_set "stage2_docker" "failed"
+            error "  /var/lib/containerd source mismatch — expected bind mount of ${expected}, got ${src:-'(unknown)'}"
             error "  Reset and re-run: sudo ${PROVISION_DIR}/provision.sh --reset-state --runpod-storage-layout"
             exit 1
         fi
         success "  /var/lib/docker mounted as runtime volume"
-        success "  /var/lib/containerd bind-mounted from ${src}"
+        success "  /var/lib/containerd bind-mounted from ${expected}"
     elif ! mountpoint -q /data/container-runtime 2>/dev/null; then
         warn "No dedicated volume at /data/container-runtime — container runtime is on root"
         warn "This is expected only if no free disk or LVM space was available"
@@ -545,12 +563,12 @@ if ! stage_done "stage2_docker"; then
         # Verify both bind mounts are active and sourced from the runtime volume.
         for link in /var/lib/docker /var/lib/containerd; do
             if ! mountpoint -q "$link" 2>/dev/null; then
+                state_set "stage2_docker" "failed"
                 error "  ${link} is not a mountpoint — DISK_SETUP may have failed mid-run"
                 error "  Reset and re-run: sudo ${PROVISION_DIR}/provision.sh --reset-state"
                 exit 1
             fi
 
-            src=$(findmnt -n -o SOURCE --target "$link" 2>/dev/null || true)
             case "$link" in
                 /var/lib/docker)
                     expected="/data/container-runtime/docker"
@@ -560,13 +578,15 @@ if ! stage_done "stage2_docker"; then
                     ;;
             esac
 
-            if [[ "$src" != "$expected" ]]; then
-                error "  ${link} source mismatch — expected ${expected}, got ${src:-'(unknown)'}"
+            if ! verify_bind_mount "$link" "$expected"; then
+                src=$(findmnt -n -o SOURCE --target "$link" 2>/dev/null || true)
+                state_set "stage2_docker" "failed"
+                error "  ${link} source mismatch — expected bind mount of ${expected}, got ${src:-'(unknown)'}"
                 error "  Reset and re-run: sudo ${PROVISION_DIR}/provision.sh --reset-state"
                 exit 1
             fi
 
-            success "  ${link} bind-mounted from ${src}"
+            success "  ${link} bind-mounted from ${expected}"
         done
     fi
 

@@ -38,8 +38,7 @@ sudo ./install/user-bootstrap.sh --user ezc --status
 - creates the user if needed, or ensures the user is in the `sudo` group if already present
 - creates `~/.ssh` with `0700` permissions
 - installs `~/.ssh/authorized_keys` with `0600` permissions
-- writes `/etc/sudoers.d/99-infra-<user>` with `NOPASSWD:ALL`
-- validates the sudoers drop-in with `visudo -cf` before completing
+- stages a temporary sudoers file, validates it with `visudo -cf`, and atomically installs `/etc/sudoers.d/99-infra-uid-<uid>` with `NOPASSWD:ALL` (UID-based naming avoids dots in usernames that `sudo` would ignore)
 
 ## Notes
 

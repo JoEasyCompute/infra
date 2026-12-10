@@ -107,7 +107,7 @@ def _arm():
     entry = trial_entry((GRUB / "grub.cfg").read_text(), env)
     if entry is None:
         return "The default boot entry already permits native AER."
-    if not re.search(r'(?m)^GRUB_DEFAULT=0\s*$', Path("/etc/default/grub").read_text()):
+    if not re.search(r'''(?m)^GRUB_DEFAULT=(?:0|"0"|'0')[ \t]*(?:#.*)?$''', Path("/etc/default/grub").read_text()):
         raise RuntimeError("Expected GRUB_DEFAULT=0 in /etc/default/grub")
     if (run("grub-probe", "--target=fs", str(GRUB)).strip() != "ext2"
             or run("grub-probe", "--target=abstraction", str(GRUB)).strip()):
@@ -126,10 +126,14 @@ def _arm():
             run("grub-editenv", str(GRUB / "grubenv"), "set", f"next_entry={ENTRY}")
             if pending().get("next_entry") != ENTRY:
                 raise RuntimeError("Could not verify the pending trial selection")
-        except RuntimeError:
-            if pending().get("next_entry") == ENTRY:
-                run("grub-editenv", str(GRUB / "grubenv"), "unset", "next_entry")
-            custom.unlink()
+        except BaseException:
+            try:
+                if pending().get("next_entry") == ENTRY:
+                    run("grub-editenv", str(GRUB / "grubenv"), "unset", "next_entry")
+            except RuntimeError:
+                pass
+            finally:
+                custom.unlink(missing_ok=True)
             raise
     finally:
         staged.unlink(missing_ok=True)
@@ -139,12 +143,16 @@ def _arm():
 def cancel(state):
     with (state / "aer-trial.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        custom = GRUB / "custom.cfg"
-        if custom.is_symlink() or not custom.is_file() or not custom.read_text().startswith(MARKER):
-            return "No tool-owned AER trial found."
-        if pending().get("next_entry") == ENTRY:
+        removed = False
+        if (GRUB / "grubenv").is_file() and pending().get("next_entry") == ENTRY:
             run("grub-editenv", str(GRUB / "grubenv"), "unset", "next_entry")
             if pending().get("next_entry") == ENTRY:
                 raise RuntimeError("Could not verify cancellation of the pending trial")
-        custom.unlink()
+            removed = True
+        custom = GRUB / "custom.cfg"
+        if not custom.is_symlink() and custom.is_file() and custom.read_text().startswith(MARKER):
+            custom.unlink()
+            removed = True
+        if not removed:
+            return "No tool-owned AER trial found."
     return "Tool-owned AER trial removed."
