@@ -62,6 +62,7 @@ Current platform status:
 │   ├── vllm-benchmark-test.sh  # vLLM + Harbor model/agent evaluation
 │   └── network-test.sh         # Network connectivity and throughput test
 ├── gpucheck/                   # Inventory / hardware inspection scripts
+├── bmc-fan/                    # Out-of-band & in-band BMC fan duty control (ASRock Rack)
 ├── monitor/                    # Monitoring helpers, including IPMI watcher
 ├── network/                    # Simple network utility scripts and IP lists
 ├── docs/                       # Detailed script reference guides
@@ -225,6 +226,7 @@ Use this as the shortest path from intent to script:
 | Build bootable live ISO | [install/build-gpu-liveiso.sh](install/build-gpu-liveiso.sh) | Standalone helper that builds a bootable ISO directly from a mounted USB root filesystem |
 | Reboot a wedged host | [install/force-reboot.sh](install/force-reboot.sh) | In-band SysRq last resort from the host console |
 | Power-cycle a dead host | [install/ipmi-power-cycle.sh](install/ipmi-power-cycle.sh) | Out-of-band BMC/IPMI recovery when the host OS cannot complete a reboot |
+| Control BMC chassis fans | [bmc-fan/bmc-fan-max.sh](bmc-fan/bmc-fan-max.sh), [bmc-fan/bmc-fan-auto.sh](bmc-fan/bmc-fan-auto.sh), [bmc-fan/bmc-fan-local.sh](bmc-fan/bmc-fan-local.sh) | Set manual fan duty or restore BMC auto mode on ASRock Rack `ROME2D32GM-2T` nodes; see [docs/bmc-fan.md](docs/bmc-fan.md) |
 
 The GPU test scripts accept repeated `-test` / `--exclude <test>` flags, so you can drop multiple lanes in one run without editing the test list.
 
@@ -626,6 +628,7 @@ bash test/fulltest-load-cycles-test.sh
 bash test/fulltest-extended-test.sh
 bash test/gpu-bin-test.sh
 bash test/vllm-benchmark-static-test.sh
+bash test/bmc-fan-test.sh
 python3 test/network-batch.sh --help
 ```
 
@@ -650,6 +653,7 @@ Script reference guides now live under [docs/](docs):
 - [docs/network-batch.md](docs/network-batch.md)
 - [docs/client-acceptance-test-kit.md](docs/client-acceptance-test-kit.md)
 - [docs/gpu-power-limit.md](docs/gpu-power-limit.md)
+- [docs/bmc-fan.md](docs/bmc-fan.md)
 - [docs/rebuild-gpu-livefs.md](docs/rebuild-gpu-livefs.md)
 - [docs/build-gpu-liveiso.md](docs/build-gpu-liveiso.md)
 - [docs/amd-base-install.md](docs/amd-base-install.md)
