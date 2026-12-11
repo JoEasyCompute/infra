@@ -63,6 +63,7 @@ Current platform status:
 │   └── network-test.sh         # Network connectivity and throughput test
 ├── gpucheck/                   # Inventory / hardware inspection scripts
 ├── bmc-fan/                    # Out-of-band & in-band BMC fan duty control (ASRock Rack)
+├── bmc-ntp/                    # BMC clock / NTP setup (ASRock Rack)
 ├── monitor/                    # Monitoring helpers, including IPMI watcher
 ├── network/                    # Simple network utility scripts and IP lists
 ├── docs/                       # Detailed script reference guides
@@ -227,6 +228,7 @@ Use this as the shortest path from intent to script:
 | Reboot a wedged host | [install/force-reboot.sh](install/force-reboot.sh) | In-band SysRq last resort from the host console |
 | Power-cycle a dead host | [install/ipmi-power-cycle.sh](install/ipmi-power-cycle.sh) | Out-of-band BMC/IPMI recovery when the host OS cannot complete a reboot |
 | Control BMC chassis fans | [bmc-fan/bmc-fan-max.sh](bmc-fan/bmc-fan-max.sh), [bmc-fan/bmc-fan-auto.sh](bmc-fan/bmc-fan-auto.sh), [bmc-fan/bmc-fan-local.sh](bmc-fan/bmc-fan-local.sh) | Set manual fan duty or restore BMC auto mode on ASRock Rack `ROME2D32GM-2T` nodes; see [docs/bmc-fan.md](docs/bmc-fan.md) |
+| Set BMC clock via NTP | [bmc-ntp/bmc-ntp.sh](bmc-ntp/bmc-ntp.sh) | Check or enable NTP on ASRock Rack BMCs (they ship with NTP off and no DNS, so clocks sit at 1970); optional SEL backup + clear for new servers; see [docs/bmc-ntp.md](docs/bmc-ntp.md) |
 
 The GPU test scripts accept repeated `-test` / `--exclude <test>` flags, so you can drop multiple lanes in one run without editing the test list.
 
@@ -629,6 +631,7 @@ bash test/fulltest-extended-test.sh
 bash test/gpu-bin-test.sh
 bash test/vllm-benchmark-static-test.sh
 bash test/bmc-fan-test.sh
+bash test/bmc-ntp-test.sh
 python3 test/network-batch.sh --help
 ```
 
@@ -654,6 +657,7 @@ Script reference guides now live under [docs/](docs):
 - [docs/client-acceptance-test-kit.md](docs/client-acceptance-test-kit.md)
 - [docs/gpu-power-limit.md](docs/gpu-power-limit.md)
 - [docs/bmc-fan.md](docs/bmc-fan.md)
+- [docs/bmc-ntp.md](docs/bmc-ntp.md)
 - [docs/rebuild-gpu-livefs.md](docs/rebuild-gpu-livefs.md)
 - [docs/build-gpu-liveiso.md](docs/build-gpu-liveiso.md)
 - [docs/amd-base-install.md](docs/amd-base-install.md)
