@@ -50,12 +50,27 @@ case "$method:$path" in
     DELETE:/api/session)
         touch "$st.logout"; echo '{ "ok": 0 }' ;;
     GET:/api/settings/date-time)
+        if [ "$host" = "blankntp.example" ]; then
+            printf '{ "id": 1, "primary_ntp": "162.159.200.1", "secondary_ntp": " ", "ntp_auto_date": 1, "utc_minutes": 0, "timestamp": %s, "timezone": "Etc\\/GMT" }\n' "$(date +%s)"
+            exit 0
+        fi
+        if [ "$host" = "badts.example" ]; then
+            echo '{ "id": 1, "primary_ntp": "162.159.200.1", "secondary_ntp": "162.159.200.123", "ntp_auto_date": 1, "timestamp": 99999999999999999 }'
+            exit 0
+        fi
+        if [ "$host" = "goneafterput.example" ] && [ -f "$st.put" ]; then
+            exit 52
+        fi
         ts=1867019
         if [ "$(cat "$st.auto")" = 1 ] && [ "$host" != "nosync.example" ]; then ts=$(date +%s); fi
         [ "$host" = "hourahead.example" ] && ts=$(( $(date +%s) + 3599 ))
         printf '{ "id": 1, "primary_ntp": "%s", "secondary_ntp": "%s", "ntp_auto_date": %s, "utc_minutes": 0, "timestamp": %s, "timezone": "Etc\\/GMT" }\n' \
             "$(cat "$st.n1")" "$(cat "$st.n2")" "$(cat "$st.auto")" "$ts" ;;
     PUT:/api/settings/date-time)
+        if [ "$host" = "errput.example" ]; then
+            echo '{ "error": "Busy", "ntp_auto_date": 1 }'
+            exit 0
+        fi
         touch "$st.put"
         printf '%s' "$body" | python3 -c '
 import json, sys
@@ -170,6 +185,67 @@ printf '# comment\r\noff.example  rack-a1 \r\n\r\ngood.example rack-a2\n' > "$TE
 out=$("$S" check -f "$TEST_TMP/t.hosts" 2>&1)
 assert_contains "$out" "OK   rack-a1 (off.example)" "hosts-file label used"
 assert_contains "$out" "2 ok, 0 failed (of 2)" "hosts-file parsed"
+
+# flags placed before check|apply still work and do not treat "apply" as a host.
+out=$("$S" -n apply off.example 2>&1)
+assert_contains "$out" "DRY  off.example (off.example): already OK" "flags before apply parsed cleanly"
+assert_contains "$out" "1 ok, 0 failed (of 1)" "apply not treated as host"
+set +e
+"$S" check apply good.example >/dev/null 2>&1; rc=$?
+set -e
+[ "$rc" = 2 ] || fail "duplicate action should exit 2 (got $rc)"
+
+# numeric bounds: HTTP_TIMEOUT=0 and invalid IPMI_TIMEOUT with --clear-sel exit 2;
+# leading zeros like MAX_SKEW=08 normalize cleanly.
+set +e
+HTTP_TIMEOUT=0 "$S" check good.example >/dev/null 2>&1; rc=$?
+set -e
+[ "$rc" = 2 ] || fail "HTTP_TIMEOUT=0 should exit 2 (got $rc)"
+set +e
+IPMI_TIMEOUT=0 "$S" apply -y --clear-sel good.example >/dev/null 2>&1; rc=$?
+set -e
+[ "$rc" = 2 ] || fail "IPMI_TIMEOUT=0 with --clear-sel should exit 2 (got $rc)"
+MAX_SKEW=08 SYNC_WAIT=00 HTTP_TIMEOUT=05 JOBS=02 "$S" check good.example >/dev/null 2>&1 \
+    || fail "leading-zero numeric env vars should normalize in base 10"
+
+# whitespace-only secondary_ntp does not shift read_dt columns or crash abs/fmt_skew.
+set +e
+out=$("$S" check blankntp.example 2>&1); rc=$?
+set -e
+[ "$rc" = 1 ] || fail "blankntp.example should exit 1 (got $rc)"
+assert_contains "$out" "OFF  blankntp.example (blankntp.example): ntp_auto=1 [162.159.200.1 -]" "whitespace secondary_ntp normalized to '-'"
+
+# out-of-range BMC timestamp fails cleanly without a Python traceback.
+set +e
+out=$("$S" check badts.example 2>&1); rc=$?
+set -e
+[ "$rc" = 1 ] || fail "badts.example should exit 1 (got $rc)"
+assert_contains "$out" "/api/settings/date-time not readable" "bad timestamp handled cleanly"
+if printf '%s\n' "$out" | grep -Fq "Traceback"; then fail "bad timestamp leaked Python traceback"; fi
+
+# PUT response containing an error key is rejected even if ntp_auto_date is echoed.
+set +e
+out=$("$S" apply -y errput.example 2>&1); rc=$?
+set -e
+[ "$rc" = 1 ] || fail "error PUT response should fail (got $rc)"
+assert_contains "$out" "BMC rejected the date-time update" "error PUT response rejected"
+
+# read_dt failure during sync wait reports unreadable endpoint instead of stale 1970 clock.
+set +e
+out=$("$S" apply -y goneafterput.example 2>&1); rc=$?
+set -e
+[ "$rc" = 1 ] || fail "goneafterput.example should fail (got $rc)"
+assert_contains "$out" "/api/settings/date-time became unreadable during sync wait" "unreadable sync poll reported accurately"
+
+# duplicate labels with --clear-sel do not collide on backup filenames.
+printf 'sel1.example dup-label\nsel2.example dup-label\n' > "$TEST_TMP/dupsel.hosts"
+out=$(SEL_BACKUP_DIR="$TEST_TMP/dupselbk" "$S" apply -y --clear-sel -f "$TEST_TMP/dupsel.hosts" 2>&1)
+assert_contains "$out" "2 ok, 0 failed (of 2)" "duplicate-label SEL clear succeeded"
+[ "$(ls "$TEST_TMP"/dupselbk/*.sel.txt | wc -l | tr -d ' ')" = "2" ] || fail "duplicate-label SEL backups collided"
+
+# literal IPv6 host is bracketed in curl URL.
+out=$("$S" check 2001:db8::10 2>&1) || true
+assert_contains "$(cat "$STATE_DIR/curl.argv")" "https://[2001:db8::10]/api/session" "IPv6 host bracketed in URL"
 
 # the password never appears on a curl command line.
 if grep -Fq -- "$PW" "$STATE_DIR/curl.argv"; then fail "password leaked onto curl argv"; fi

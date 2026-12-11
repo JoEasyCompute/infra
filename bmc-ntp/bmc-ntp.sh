@@ -16,7 +16,7 @@ NTP2=${NTP2:-162.159.200.123}
 MAX_SKEW=${MAX_SKEW:-10}          # seconds of clock error still counted as OK
 SYNC_WAIT=${SYNC_WAIT:-60}        # seconds to wait for the first NTP sync
 HTTP_TIMEOUT=${HTTP_TIMEOUT:-20}
-ACTION=check
+ACTION=""
 CLEAR_SEL=0
 SEL_BACKUP_DIR=${SEL_BACKUP_DIR:-$PWD/sel-backups}
 
@@ -62,39 +62,75 @@ case ${1:-} in
   check|apply) ACTION=$1; shift ;;
 esac
 parse_common "$@"
+if [ -z "$ACTION" ] && [ "${#TARGETS[@]}" -gt 0 ]; then
+  case ${TARGETS[0]} in
+    check|apply)
+      ACTION=${TARGETS[0]}
+      if [ "${#TARGETS[@]}" -gt 1 ]; then
+        TARGETS=("${TARGETS[@]:1}")
+      else
+        TARGETS=()
+      fi ;;
+  esac
+fi
+ACTION=${ACTION:-check}
+for t in ${TARGETS[@]+"${TARGETS[@]}"}; do
+  case $t in
+    check|apply) die "unexpected '$t' among hosts (pass check|apply once before host arguments)" ;;
+  esac
+done
 
 command -v curl >/dev/null || die "curl not found"
 command -v python3 >/dev/null || die "python3 not found"
 [ -n "${IPMI_PASSWORD:-}" ] || die "IPMI_PASSWORD is not set"
 for v in MAX_SKEW SYNC_WAIT HTTP_TIMEOUT JOBS; do
   eval "x=\$$v"; case $x in ''|*[!0-9]*) die "$v must be a non-negative integer" ;; esac
+  eval "$v=\$((10#$x))"
 done
 [ "$JOBS" -ge 1 ] || die "--jobs must be at least 1"
+[ "$HTTP_TIMEOUT" -ge 1 ] || die "HTTP_TIMEOUT must be at least 1"
 for s in "$NTP1" "$NTP2"; do
   case $s in *[!A-Za-z0-9.:-]*|'') die "bad NTP server '$s'" ;; esac
 done
 if [ "$CLEAR_SEL" = 1 ]; then
   [ "$ACTION" = apply ] || die "--clear-sel only works with apply"
   command -v ipmitool >/dev/null || die "ipmitool not found (needed for --clear-sel)"
+  for v in IPMI_TIMEOUT IPMI_RETRIES; do
+    eval "x=\$$v"; case $x in ''|*[!0-9]*) die "$v must be a positive integer" ;; esac
+    eval "$v=\$((10#$x))"
+    eval "[ \"\$$v\" -ge 1 ]" || die "$v must be a positive integer"
+  done
 fi
 
 # --- BMC web session -------------------------------------------------------
 # Each worker runs in its own subshell, so these globals are per host.
-WS_DIR="" ; WS_TOKEN="" ; WS_HOST=""
+WS_DIR="" ; WS_TOKEN="" ; WS_HOST="" ; WS_URL_HOST=""
+
+ws_url_host() {
+  case $1 in
+    *:*\[*\]*) echo "$1" ;;
+    *:*)       echo "[$1]" ;;
+    *)         echo "$1" ;;
+  esac
+}
 
 ws_login() {
   WS_HOST=$1
+  WS_URL_HOST=$(ws_url_host "$WS_HOST")
   WS_DIR=$(mktemp -d "${TMPDIR:-/tmp}/bmc-ntp.XXXXXX") || return 1
   chmod 700 "$WS_DIR"
   local resp
   # Password goes in on stdin (password@-), so it never shows up in `ps`.
   resp=$(printf '%s' "$IPMI_PASSWORD" | curl -sk -m "$HTTP_TIMEOUT" \
-    -c "$WS_DIR/cookies" -X POST "https://$WS_HOST/api/session" \
+    -c "$WS_DIR/cookies" -X POST "https://$WS_URL_HOST/api/session" \
     --data-urlencode "username=$IPMI_USER" --data-urlencode "password@-") || return 1
   WS_TOKEN=$(printf '%s' "$resp" | python3 -c \
     'import json,sys
-try: print(json.load(sys.stdin).get("CSRFToken",""))
-except Exception: print("")')
+try:
+    j = json.load(sys.stdin)
+    print(j.get("CSRFToken","") if isinstance(j, dict) else "")
+except Exception:
+    print("")')
   [ -n "$WS_TOKEN" ]
 }
 
@@ -102,7 +138,7 @@ ws_logout() {
   # BMCs allow only a few web sessions at once: always log out.
   if [ -n "$WS_TOKEN" ]; then
     curl -sk -m "$HTTP_TIMEOUT" -b "$WS_DIR/cookies" -H "X-CSRFTOKEN: $WS_TOKEN" \
-      -X DELETE "https://$WS_HOST/api/session" >/dev/null 2>&1
+      -X DELETE "https://$WS_URL_HOST/api/session" >/dev/null 2>&1
   fi
   [ -n "$WS_DIR" ] && rm -rf "$WS_DIR"
   WS_TOKEN="" ; WS_DIR=""
@@ -112,21 +148,32 @@ ws_logout() {
 ws() {
   local args=(-sk -m "$HTTP_TIMEOUT" -b "$WS_DIR/cookies" -H "X-CSRFTOKEN: $WS_TOKEN" -X "$1")
   [ $# -ge 3 ] && args+=(-H "Content-Type: application/json" -d "$3")
-  curl "${args[@]}" "https://$WS_HOST$2"
+  curl "${args[@]}" "https://$WS_URL_HOST$2"
 }
 
-# read_dt -> "auto ntp1 ntp2 skew_seconds bmc_iso" (skew = bmc - local clock)
+# read_dt -> "auto\tntp1\tntp2\tskew_seconds\tbmc_iso" (skew = bmc - local clock)
 read_dt() {
   ws GET /api/settings/date-time | python3 -c '
 import json, sys, time, datetime
 try:
     j = json.load(sys.stdin)
+    if not isinstance(j, dict):
+        sys.exit(1)
     ts = int(j["timestamp"])
+    iso = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 except Exception:
     sys.exit(1)
-print(j.get("ntp_auto_date", "?"), j.get("primary_ntp") or "-", j.get("secondary_ntp") or "-",
-      ts - int(time.time()),
-      datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))'
+def clean(v, default):
+    s = "" if v is None else str(v).strip()
+    s = "_".join(s.split())
+    return s or default
+print("%s\t%s\t%s\t%d\t%s" % (
+    clean(j.get("ntp_auto_date"), "?"),
+    clean(j.get("primary_ntp"), "-"),
+    clean(j.get("secondary_ntp"), "-"),
+    ts - int(time.time()),
+    iso,
+))'
 }
 
 abs() { local n=$1; [ "$n" -lt 0 ] && n=$((-n)); echo "$n"; }
@@ -145,9 +192,15 @@ is_good() { # auto ntp1 ntp2 skew
 }
 
 clear_sel() {
-  local host=$1 label=$2 f
+  local host=$1 label=$2 safe_label safe_host prefix f
   mkdir -p "$SEL_BACKUP_DIR" || return 1
-  f="$SEL_BACKUP_DIR/$(printf '%s' "$label" | tr -c 'A-Za-z0-9._-' _)-$(date -u +%Y%m%dT%H%M%SZ).sel.txt"
+  safe_label=$(printf '%s' "$label" | tr -c 'A-Za-z0-9._-' _)
+  safe_host=$(printf '%s' "$host" | tr -c 'A-Za-z0-9._-' _)
+  prefix=${safe_label:-$safe_host}
+  if [ "$label" != "$host" ] && [ -n "$safe_host" ] && [ "$prefix" != "$safe_host" ]; then
+    prefix="${prefix}_${safe_host}"
+  fi
+  f="$SEL_BACKUP_DIR/${prefix}-$(date -u +%Y%m%dT%H%M%SZ).sel.txt"
   # A full SEL (3600+ entries) takes minutes to read on these BMCs.
   if ! ipmi "$host" sel elist >"$f" 2>&1; then
     echo "SEL backup failed: $f"; return 1
@@ -157,8 +210,10 @@ clear_sel() {
 }
 
 worker() {
-  local host=$1 label=$2 st auto n1 n2 skew iso waited body selmsg=""
+  local host=$1 label=$2 st auto n1 n2 skew iso waited read_ok body put_resp selmsg=""
   trap 'ws_logout' EXIT
+  trap 'ws_logout; exit 130' INT
+  trap 'ws_logout; exit 143' TERM
   if ! ws_login "$host"; then
     echo "FAIL $label ($host): web login failed (unreachable, wrong password, or session limit)"
     return 1
@@ -167,7 +222,7 @@ worker() {
     echo "FAIL $label ($host): /api/settings/date-time not readable (unsupported firmware?)"
     return 1
   fi
-  read -r auto n1 n2 skew iso <<<"$st"
+  IFS=$'\t' read -r auto n1 n2 skew iso <<<"$st"
 
   if [ "$ACTION" = check ]; then
     if is_good "$auto" "$n1" "$n2" "$skew"; then
@@ -190,17 +245,33 @@ worker() {
 
   if ! is_good "$auto" "$n1" "$n2" "$skew"; then
     body=$(printf '{"id":1,"primary_ntp":"%s","secondary_ntp":"%s","ntp_auto_date":1,"utc_minutes":0,"timezone":"Etc/GMT"}' "$NTP1" "$NTP2")
-    if ! ws PUT /api/settings/date-time "$body" | grep -q '"ntp_auto_date": *1'; then
+    if ! put_resp=$(ws PUT /api/settings/date-time "$body") || ! printf '%s' "$put_resp" | python3 -c '
+import json, sys
+try:
+    j = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if not isinstance(j, dict) or j.get("error"):
+    sys.exit(1)
+sys.exit(0 if str(j.get("ntp_auto_date", "")) == "1" else 1)'; then
       echo "FAIL $label ($host): BMC rejected the date-time update"
       return 1
     fi
     waited=0
+    read_ok=0
     while :; do
-      st=$(read_dt) && read -r auto n1 n2 skew iso <<<"$st"
-      is_good "$auto" "$n1" "$n2" "$skew" && break
+      if st=$(read_dt); then
+        IFS=$'\t' read -r auto n1 n2 skew iso <<<"$st"
+        read_ok=1
+        is_good "$auto" "$n1" "$n2" "$skew" && break
+      fi
       [ "$waited" -ge "$SYNC_WAIT" ] && break
       sleep 5; waited=$((waited + 5))
     done
+    if [ "$read_ok" != 1 ]; then
+      echo "FAIL $label ($host): ntp enabled but /api/settings/date-time became unreadable during sync wait"
+      return 1
+    fi
     if ! is_good "$auto" "$n1" "$n2" "$skew"; then
       echo "FAIL $label ($host): ntp enabled but clock still $iso (off $(fmt_skew "$skew")) after ${SYNC_WAIT}s - can this BMC reach $NTP1 on udp/123?"
       return 1

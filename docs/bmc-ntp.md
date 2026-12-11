@@ -10,8 +10,7 @@ Out of the box these BMCs have NTP **disabled**, point at `pool.ntp.org` /
 `time.nist.gov`, and have **no DNS servers**, so those names could never
 resolve anyway. After any BMC reset the clock falls back to 1970. The result:
 SEL entries, DCMI readings and audit logs carry 1970 timestamps, which makes
-reset/outage forensics very hard. (This turned up on 7v13046-hostedai-12h on
-2026-12-11. Every Warehouse 7V13 BMC was on 1970 time.)
+reset/outage forensics very hard.
 
 The script sets the servers as **IP addresses** (Cloudflare anycast NTP
 `162.159.200.1` / `162.159.200.123` by default) and turns NTP on.
@@ -25,17 +24,17 @@ the web API has applied it. Trust `check`, not Redfish.
 ## Usage
 
 ```bash
-export IPMI_PASSWORD=...          # BMC admin password (already in ~/.zshrc)
+export IPMI_PASSWORD=...          # BMC admin password
 
-bmc-ntp/bmc-ntp.sh check 10.10.20.227                 # read-only status
-bmc-ntp/bmc-ntp.sh apply 10.10.20.227                 # enable NTP (asks first)
-bmc-ntp/bmc-ntp.sh apply -y -f bmc-ntp/warehouse.hosts
-bmc-ntp/bmc-ntp.sh apply -n -f bmc-ntp/warehouse.hosts  # dry run
+bmc-ntp/bmc-ntp.sh check 192.0.2.10                   # read-only status
+bmc-ntp/bmc-ntp.sh apply 192.0.2.10                   # enable NTP (asks first)
+bmc-ntp/bmc-ntp.sh apply -y -f bmc-ntp/site.hosts
+bmc-ntp/bmc-ntp.sh apply -n -f bmc-ntp/site.hosts     # dry run
 ```
 
 New server: `apply --clear-sel` also saves the SEL to `$SEL_BACKUP_DIR`
 (default `./sel-backups/`) and then clears it, so a factory/burn-in SEL can't
-fill up and silently stop logging (7v13046's SEL had been full since August).
+fill up and silently stop logging.
 
 ```bash
 bmc-ntp/bmc-ntp.sh apply --clear-sel <bmc-ip>
@@ -44,9 +43,9 @@ bmc-ntp/bmc-ntp.sh apply --clear-sel <bmc-ip>
 Output is one line per BMC:
 
 ```
-OK   7v13046-hostedai-12h (10.10.20.227): ntp on [162.159.200.1 162.159.200.123], clock 2026-12-11T09:28:14Z (off 0s)
-OFF  10.10.20.214 (10.10.20.214): ntp_auto=0 [pool.ntp.org time.nist.gov], clock 1970-01-22T14:41:45Z (off -20776d)
-FAIL 7v13058-hostedai-12b (10.10.20.109): web login failed (unreachable, wrong password, or session limit)
+OK   rack1-node01 (192.0.2.10): ntp on [162.159.200.1 162.159.200.123], clock 2026-12-11T09:28:14Z (off 0s)
+OFF  192.0.2.11 (192.0.2.11): ntp_auto=0 [pool.ntp.org time.nist.gov], clock 1970-01-22T14:41:45Z (off -20776d)
+FAIL rack1-node03 (192.0.2.12): web login failed (unreachable, wrong password, or session limit)
 ```
 
 `apply` leaves hosts that are already correct alone and is safe to re-run.
@@ -58,7 +57,7 @@ practice these BMCs sync within a second.
 
 | Option | Meaning |
 |---|---|
-| `check` / `apply` | first argument; `check` is the default and read-only |
+| `check` / `apply` | action (`check` is the default and read-only); accepted before or after flags |
 | `-f, --hosts-file FILE` | `HOST [label]` per line; `#` comments, CRLF, BOM tolerated |
 | `--ntp1 IP`, `--ntp2 IP` | NTP servers (default Cloudflare anycast IPs) |
 | `--clear-sel` | `apply` only: back up then clear the SEL (needs `ipmitool`) |
@@ -68,39 +67,33 @@ practice these BMCs sync within a second.
 | `-n, --dry-run` | show what `apply` would change |
 
 Environment: `IPMI_PASSWORD` (required), `IPMI_USER`, `NTP1`, `NTP2`,
-`MAX_SKEW`, `SYNC_WAIT`, `HTTP_TIMEOUT`, `SEL_BACKUP_DIR`, `JOBS`.
+`MAX_SKEW`, `SYNC_WAIT`, `HTTP_TIMEOUT` (`>= 1`, default `20`),
+`SEL_BACKUP_DIR`, `JOBS` (`>= 1`), plus `IPMI_TIMEOUT`/`IPMI_RETRIES` when
+`--clear-sel` is used.
 Requires `curl` and `python3`. The password is sent to curl on stdin, never
-on a command line, and each web session is logged out (the BMCs only allow a
-few at a time).
+on a command line, and each web session is logged out on normal exit or
+`INT`/`TERM` (the BMCs only allow a few concurrent sessions).
 
 Exit status: `0` all OK, `1` any host failed or (for `check`) is not set up,
 `2` usage error.
 
 ## Hosts files
 
-Same format as `bmc-fan/` (`*.hosts` is gitignored because it contains real
-IPs). BMC IPs are also in the GPUStatusCheck database
-(`machine_network_snapshots.bmc_ip_address`). Local lists kept next to the
-script: `warehouse.hosts`, `phil.hosts`, `neil-shed2.hosts` (ASRock only:
-the Neil-Shed2 `7702c*` nodes are Supermicro and are left out).
-
-Each site's BMC network is only reachable over that site's WireGuard profile
-on the Mac: `WG-Network-B-Joseph` → Warehouse (10.10.20.x),
-`WG-Phil-Joseph` → Phil (192.168.107.x), `WG-NeilTelford-Joseph` →
-Neil-Shed2 (192.168.106.x). Switch with `scutil --nc stop/start "<name>"`.
+Same format as `bmc-fan/` (`*.hosts` and `sel-backups/` are gitignored to keep
+real BMC IPs and SEL dumps out of git). Store one ASRock Rack BMC list per site
+next to the script (exclude non-ASRock/Supermicro nodes) and connect to the
+matching site WireGuard/management VPN before running `check` or `apply`.
 
 ## Troubleshooting
 
 - `web login failed` but `ipmitool ... mc info` works: the BMC's web server
   is down (ports 80/443 closed). A BMC cold reset (`ipmitool ... mc reset
   cold`) usually brings it back. This restarts only the BMC, not the host.
-  Seen on 7v13042-clore-16f and 7v13058-hostedai-12b (2026-12-11).
 - `ntp enabled but clock still ...`: the BMC's management network can't reach
   the NTP server on udp/123. Use `--ntp1/--ntp2` with a reachable server.
-  On ezc-turintech-n08b (fw 1.26) NTP was enabled but the clock stayed
-  59 min fast. Turning NTP off and on again in the web UI (Settings → Date &
-  Time) fixed the clock, but that also set the time by hand, so re-run
-  `check` later to confirm it's really holding sync.
+  On some firmware `1.26` nodes where NTP showed enabled but the clock stayed
+  ~59 min fast, toggling NTP off and back on in the web UI (Settings → Date &
+  Time) kicked sync; re-run `check` later to confirm it holds sync.
 
 ## Tests
 
