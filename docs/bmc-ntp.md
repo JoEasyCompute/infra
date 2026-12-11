@@ -80,7 +80,14 @@ Exit status: `0` all OK, `1` any host failed or (for `check`) is not set up,
 
 Same format as `bmc-fan/` (`*.hosts` is gitignored because it contains real
 IPs). BMC IPs are also in the GPUStatusCheck database
-(`machine_network_snapshots.bmc_ip_address`).
+(`machine_network_snapshots.bmc_ip_address`). Local lists kept next to the
+script: `warehouse.hosts`, `phil.hosts`, `neil-shed2.hosts` (ASRock only:
+the Neil-Shed2 `7702c*` nodes are Supermicro and are left out).
+
+Each site's BMC network is only reachable over that site's WireGuard profile
+on the Mac: `WG-Network-B-Joseph` → Warehouse (10.10.20.x),
+`WG-Phil-Joseph` → Phil (192.168.107.x), `WG-NeilTelford-Joseph` →
+Neil-Shed2 (192.168.106.x). Switch with `scutil --nc stop/start "<name>"`.
 
 ## Troubleshooting
 
@@ -90,6 +97,10 @@ IPs). BMC IPs are also in the GPUStatusCheck database
   Seen on 7v13042-clore-16f and 7v13058-hostedai-12b (2026-12-11).
 - `ntp enabled but clock still ...`: the BMC's management network can't reach
   the NTP server on udp/123. Use `--ntp1/--ntp2` with a reachable server.
+  On ezc-turintech-n08b (fw 1.26) NTP was enabled but the clock stayed
+  59 min fast. Turning NTP off and on again in the web UI (Settings → Date &
+  Time) fixed the clock, but that also set the time by hand, so re-run
+  `check` later to confirm it's really holding sync.
 
 ## Tests
 

@@ -17,6 +17,7 @@ PW='s3cret &pw=1'
 #   good.example    already synced to the default servers
 #   nosync.example  accepts the update but the clock never syncs
 #   down.example    unreachable
+#   hourahead.example  clock ~1 h fast (skew formatting)
 cat > "$MOCK_BIN/curl" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -51,6 +52,7 @@ case "$method:$path" in
     GET:/api/settings/date-time)
         ts=1867019
         if [ "$(cat "$st.auto")" = 1 ] && [ "$host" != "nosync.example" ]; then ts=$(date +%s); fi
+        [ "$host" = "hourahead.example" ] && ts=$(( $(date +%s) + 3599 ))
         printf '{ "id": 1, "primary_ntp": "%s", "secondary_ntp": "%s", "ntp_auto_date": %s, "utc_minutes": 0, "timestamp": %s, "timezone": "Etc\\/GMT" }\n' \
             "$(cat "$st.n1")" "$(cat "$st.n2")" "$(cat "$st.auto")" "$ts" ;;
     PUT:/api/settings/date-time)
@@ -139,6 +141,12 @@ set -e
 assert_contains "$out" "FAIL nosync.example" "unsynced clock is a failure"
 assert_contains "$out" "udp/123" "sync failure hints at NTP reachability"
 assert_contains "$out" "FAIL down.example (down.example): web login failed" "unreachable BMC fails"
+
+# an hour-ish error is shown in minutes, not rounded down to "0h".
+set +e
+out=$("$S" check hourahead.example 2>&1)
+set -e
+assert_contains "$out" "(off 59m)" "skew under 2h shown in minutes"
 
 # wrong password fails cleanly.
 set +e

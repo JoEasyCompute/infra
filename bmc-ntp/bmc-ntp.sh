@@ -135,6 +135,7 @@ abs() { local n=$1; [ "$n" -lt 0 ] && n=$((-n)); echo "$n"; }
 fmt_skew() {
   local s; s=$(abs "$1")
   if [ "$s" -lt 120 ]; then echo "${1}s"
+  elif [ "$s" -lt 7200 ]; then echo "$(($1 / 60))m"
   elif [ "$s" -lt 172800 ]; then echo "$(($1 / 3600))h"
   else echo "$(($1 / 86400))d"; fi
 }
